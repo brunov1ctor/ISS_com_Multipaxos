@@ -1,5 +1,5 @@
 // MultiPaxos Group Management - Gerenciamento de grupos para multicast atômico.
-// Grupo 0: Sequenciador GSN (todos os nós). Grupos 1+: Dados (subconjuntos).
+// Grupo 0: todos os nós (usado pelo broadcast). Grupos 1+: dados (subconjuntos).
 package orderer
 
 import (
@@ -14,8 +14,8 @@ import (
 
 type GroupID uint32
 
-// AtomicMulticast é o registro compartilhado de quais nós pertencem a cada grupo. Grupo 0 é
-// sempre o sequenciador GSN (todos os nós); grupos 1+ são grupos de dados (subconjuntos).
+// AtomicMulticast é o registro compartilhado de quais nós pertencem a cada grupo. Grupo 0 tem
+// todos os nós (broadcast e numeração dos buckets); grupos 1+ são grupos de dados.
 type AtomicMulticast struct {
 	mu        sync.RWMutex
 	groups    map[GroupID][]int32 // grupo -> lista de IDs dos nós membros
@@ -58,12 +58,9 @@ func (am *AtomicMulticast) GetDefinedGroups() []uint32 {
 	return groups
 }
 
-// GetDataGroupIndex retorna a posição 0-based de gid entre os grupos de DADOS (grupo 0,
-// sequenciador GSN, é excluído) e o total de grupos de dados. Usado pra calcular o offset de
-// SN de cada grupo no intercalamento global (ver runSegment em multipaxosorderer.go): como o
-// grupo 0 nunca comita batch nenhum, ele não pode ocupar posição no stride, senão esse SN fica
-// vazio pra sempre e trava o avanço de firstEmptySN/checkpoint (log.go, WaitForEntry). Todo nó
-// calcula o mesmo índice pro mesmo gid porque parte da mesma lista ordenada (GetDefinedGroups).
+// GetDataGroupIndex retorna a posição 0-based de gid entre os grupos de dados (sem o grupo 0) e o
+// total de grupos de dados: o offset e o passo de SN de cada grupo no log intercalado. Todo nó
+// calcula o mesmo índice porque parte da mesma lista ordenada (GetDefinedGroups).
 func (am *AtomicMulticast) GetDataGroupIndex(gid uint32) (idx int32, total int32) {
 	all := am.GetDefinedGroups()
 	data := make([]uint32, 0, len(all))
@@ -99,15 +96,6 @@ func (am *AtomicMulticast) LoadGroupsFromYAML(filename string) error {
 		am.DefineGroup(gid, members...)
 	}
 	return nil
-}
-
-func (am *AtomicMulticast) UpdateSequencerGroup() {
-	am.mu.Lock()
-	defer am.mu.Unlock()
-	allNodes := membership.AllNodeIDs()
-	if len(allNodes) > 0 {
-		am.groups[0] = append([]int32{}, allNodes...)
-	}
 }
 
 func (am *AtomicMulticast) IsMember(groupID uint32, nodeID int32) bool {

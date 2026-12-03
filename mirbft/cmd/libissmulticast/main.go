@@ -6,8 +6,7 @@
 //	Windows: go build -buildmode=c-shared -o iss_multicast.dll ./cmd/libissmulticast
 //	Linux:   go build -buildmode=c-shared -o libiss_multicast.so ./cmd/libissmulticast
 //
-// A ordem total (local/global) é configuração do sistema (TotalOrder, definido no deploy),
-// não do cliente: misturar modos quebraria a garantia global.
+// As mensagens são entregues em ordem total global (decidida nos nós, não no cliente).
 //
 // Convenção de retorno: 0 = sucesso, -1 = erro (a mensagem fica em iss_last_error()).
 package main
@@ -59,8 +58,7 @@ func iss_connect(configFile, discoveryAddr *C.char) C.int {
 	return 0
 }
 
-// iss_multicast envia msg para o grupo. A ordem (local ou global) é do sistema, definida no
-// deploy (./deploy.sh ... --order global), não pelo cliente.
+// iss_multicast envia msg para o grupo; a ordem é decidida nos nós.
 //
 //export iss_multicast
 func iss_multicast(group C.uint, msg *C.char) C.int {

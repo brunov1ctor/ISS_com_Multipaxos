@@ -118,7 +118,7 @@ type configuration struct {
 	// client.go pro grupo apontado, em vez de deixar nil (roteamento automático por hash no
 	// servidor). Nunca vem de config.yml -- é setado em memória só pelo comando
 	// "orderingclient api ... overload <grupo> <duração>" (ver apimode.go), antes de chamar
-	// RunBenchmarkClients. Ponteiro (não int com sentinela -1) porque group 0 (Sequencer) não
+	// RunBenchmarkClients. Ponteiro (não int com sentinela -1) porque group 0 (todos os nós) não
 	// é um grupo de dados válido pra TouchedGroups, mas ainda assim é um uint32 "normal" -- nil
 	// é o único jeito de dizer "desligado" sem colidir com nenhum ID de grupo real.
 	OverloadGroupOverride *uint32 `yaml:"-"`
@@ -145,8 +145,8 @@ type configuration struct {
 	RequestInputChannelBuffer int    `yaml:"RequestInputChannelBuffer"`
 	BatchVerifier             string `yaml:"BatchVerifier"`
 
-	// Proxy configuration for cross-op GSN assignment
-	CrossOpProxyNodeID int32 `yaml:"CrossOpProxyNodeID"` // Node ID that acts as proxy for cross-op GSN assignment. Set to -1 to disable (all nodes assign GSN).
+	// Proxy fixo para cross-ops no cliente de benchmark
+	CrossOpProxyNodeID int32 `yaml:"CrossOpProxyNodeID"` // Node ID that receives every cross-op from the benchmark client. -1 = any node.
 
 	// Maximum size (bytes) of a cross-op batch proposed by CutBatchWithMode. 0 (or unset) falls back to 32KB.
 	CrossOpBatchMaxBytes int `yaml:"CrossOpBatchMaxBytes"`
@@ -154,17 +154,6 @@ type configuration struct {
 	// MultiPaxos: quantos SNs cada grupo (ou o broadcast) mantém em andamento ao mesmo tempo. 0 vira 2.
 	MaxInFlightSNs int `yaml:"MaxInFlightSNs"`
 
-	// Ordem total do serviço de multicast:
-	// "local" (padrão) = mesma ordem só entre mensagens do mesmo grupo;
-	// "global" = uma única ordem para todas as mensagens (toda mensagem recebe GSN + META).
-	// Vale para o sistema inteiro; não é escolhido por cliente.
-	TotalOrder string `yaml:"TotalOrder"`
-
-	// Sequencer leader election (GSN sequencer failover)
-	SequencerHeartbeatMs       int           `yaml:"SequencerHeartbeatMs"`       // Leader heartbeat period. 0 (or unset) falls back to 100ms.
-	SequencerHeartbeat         time.Duration // Derived from SequencerHeartbeatMs.
-	SequencerElectionTimeoutMs int           `yaml:"SequencerElectionTimeoutMs"` // Min follower election timeout (randomized [min,2*min]). 0 (or unset) falls back to 500ms.
-	SequencerElectionTimeout   time.Duration // Derived from SequencerElectionTimeoutMs.
 }
 
 func LoadFile(configFileName string) {
@@ -232,8 +221,6 @@ func LoadFile(configFileName string) {
 	logger.Debug().Str("BatchVerifier", Config.BatchVerifier).Msg("Config")
 	logger.Debug().Int32("CrossOpProxyNodeID", Config.CrossOpProxyNodeID).Msg("Config")
 	logger.Debug().Int("CrossOpBatchMaxBytes", Config.CrossOpBatchMaxBytes).Msg("Config")
-	logger.Debug().Int("SequencerHeartbeatMs", Config.SequencerHeartbeatMs).Msg("Config")
-	logger.Debug().Int("SequencerElectionTimeoutMs", Config.SequencerElectionTimeoutMs).Msg("Config")
 	logger.Debug().Int("CrossOpRatio", Config.CrossOpRatio).Msg("Config")
 	logger.Debug().Str("CrossOpGroupWeights", Config.CrossOpGroupWeights).Msg("Config")
 
@@ -249,25 +236,6 @@ func LoadFile(configFileName string) {
 		Config.MaxInFlightSNs = 2
 	}
 	logger.Info().Int("MaxInFlightSNs", Config.MaxInFlightSNs).Msg("Config")
-
-	switch Config.TotalOrder {
-	case "":
-		Config.TotalOrder = "local"
-	case "local", "global":
-	default:
-		logger.Fatal().Str("TotalOrder", Config.TotalOrder).Msg("TotalOrder deve ser 'local' ou 'global'")
-	}
-	logger.Info().Str("TotalOrder", Config.TotalOrder).Msg("Ordem total do multicast")
-
-	if Config.SequencerHeartbeatMs <= 0 {
-		Config.SequencerHeartbeatMs = 100
-	}
-	Config.SequencerHeartbeat = time.Duration(Config.SequencerHeartbeatMs) * time.Millisecond
-
-	if Config.SequencerElectionTimeoutMs <= 0 {
-		Config.SequencerElectionTimeoutMs = 500
-	}
-	Config.SequencerElectionTimeout = time.Duration(Config.SequencerElectionTimeoutMs) * time.Millisecond
 
 	parseCrossOpGroupWeights(Config.CrossOpGroupWeights)
 }

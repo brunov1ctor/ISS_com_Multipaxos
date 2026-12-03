@@ -17,7 +17,6 @@ package request
 import (
 	"bytes"
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/rs/zerolog"
@@ -502,22 +501,7 @@ func (r *Request) log() *zerolog.Event {
 }
 
 
-// FindRequestWithGSN procura request com GSN específico no bucket
-// GSN puro: considera TODAS as requests, não só cross-ops
-// ATTENTION: Bucket must be LOCKED when calling this method
-func (b *Bucket) FindRequestWithGSN(expectedGSN uint64) *Request {
-	r := b.FirstRequest
-	for r != nil {
-		if r.Msg.GSN == expectedGSN {
-			return r
-		}
-		r = r.Next
-	}
-	return nil
-}
-
-// RemoveFirstSingleGroup remove primeira request single-group do bucket
-// Usado quando cross-op com expectedGSN não está disponível
+// RemoveFirstSingleGroup remove até n requests single-group do bucket
 // ATTENTION: Bucket must be LOCKED when calling this method
 func (b *Bucket) RemoveFirstSingleGroup(n int, dest []*Request) []*Request {
 	r := b.FirstRequest
@@ -534,64 +518,13 @@ func (b *Bucket) RemoveFirstSingleGroup(n int, dest []*Request) []*Request {
 }
 
 
-// HasAnyCrossOp verifica se há qualquer cross-op no bucket
-// Usado para priorizar cross-ops sobre single-group
-// ATTENTION: Bucket must be LOCKED when calling this method
-func (b *Bucket) HasAnyCrossOp() bool {
-	r := b.FirstRequest
-	for r != nil {
-		if len(r.Msg.TouchedGroups) > 1 {
-			return true
-		}
-		r = r.Next
-	}
-	return false
-}
-
-
-// FindMinByGSN encontra request com menor GSN no bucket (TODAS as requests)
-// Implementa GSN puro conforme artigo - não só cross-ops
-// ATTENTION: Bucket must be LOCKED when calling this method
-func (b *Bucket) FindMinByGSN() *Request {
-	var minReq *Request
-	var minGSN uint64 = ^uint64(0) // Max uint64
-	
-	r := b.FirstRequest
-	for r != nil {
-		if r.Msg.GSN > 0 && r.Msg.GSN < minGSN {
-			minGSN = r.Msg.GSN
-			minReq = r
-		}
-		r = r.Next
-	}
-	return minReq
-}
-
-// FindMinCrossOpByGSN encontra cross-op com menor GSN no bucket
-// Usado para ordenação por GSN (atomic global order)
-// ATTENTION: Bucket must be LOCKED when calling this method
-func (b *Bucket) FindMinCrossOpByGSN() *Request {
-	var minReq *Request
-	var minGSN uint64 = ^uint64(0) // Max uint64
-
-	r := b.FirstRequest
-	for r != nil {
-		if r.Msg.GSN > 0 && r.Msg.GSN < minGSN {
-			minGSN = r.Msg.GSN
-			minReq = r
-		}
-		r = r.Next
-	}
-	return minReq
-}
-
-// FindAllCrossOps returns all cross-ops in the bucket (GSN > 0, TouchedGroups > 1).
+// FindAllCrossOps returns all cross-ops in the bucket (TouchedGroups > 1).
 // ATTENTION: Bucket must be LOCKED when calling this method.
 func (b *Bucket) FindAllCrossOps() []*Request {
 	var result []*Request
 	r := b.FirstRequest
 	for r != nil {
-		if r.Msg.GSN > 0 { // multi-grupo ou modo global
+		if len(r.Msg.TouchedGroups) > 1 {
 			result = append(result, r)
 		}
 		r = r.Next
@@ -599,17 +532,3 @@ func (b *Bucket) FindAllCrossOps() []*Request {
 	return result
 }
 
-// FindSystemRequest procura primeira request sistêmica (SYSTEM:*) no bucket
-// Usado para priorizar GSN_REQUEST e META_STREAM no grupo 0
-// ATTENTION: Bucket must be LOCKED when calling this method
-func (b *Bucket) FindSystemRequest() *Request {
-	r := b.FirstRequest
-	for r != nil {
-		payload := string(r.Msg.Payload)
-		if strings.HasPrefix(payload, "SYSTEM:") {
-			return r
-		}
-		r = r.Next
-	}
-	return nil
-}

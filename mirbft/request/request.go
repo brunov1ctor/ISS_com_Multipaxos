@@ -61,20 +61,8 @@ var (
 	// Function used for verifying request batches. Set during initialization.
 	batchVerifierFunc func(*Batch) bool
 	
-	// Proxy interceptor para atribuir GSN
-	proxyInterceptor func(*Request)
-	
-	// GSN barrier checker para atomic global order
-	gsnBarrierChecker func(uint64) bool
-	
-	// GSN generator (injected by orderer to avoid import cycle)
-	gsnGenerator func() uint64
-	
 	// Group members getter (injected by orderer to avoid import cycle)
 	groupMembersGetter func(uint32) []int32
-	
-	// META publisher (injected by orderer to avoid import cycle)
-	metaPublisher func(uint64, []uint32)
 	
 	// Preprocessor customizado (ex: atomic multicast)
 	requestPreprocessor func(*pb.ClientRequest) bool
@@ -204,33 +192,11 @@ type Request struct {
 	// OpID: identificador determinístico da operação
 	OpID string
 
-	// GSN: Global Sequence Number para cross-ops
-	GSN uint64
-}
-
-// SetProxyInterceptor configura interceptor do proxy
-func SetProxyInterceptor(fn func(*Request)) {
-	proxyInterceptor = fn
-}
-
-// SetGSNBarrierChecker configura checker de barreira GSN
-func SetGSNBarrierChecker(fn func(uint64) bool) {
-	gsnBarrierChecker = fn
-}
-
-// SetGSNGenerator configura gerador de GSN (injected by orderer)
-func SetGSNGenerator(fn func() uint64) {
-	gsnGenerator = fn
 }
 
 // SetGroupMembersGetter configura getter de membros de grupo (injected by orderer)
 func SetGroupMembersGetter(fn func(uint32) []int32) {
 	groupMembersGetter = fn
-}
-
-// SetMETAPublisher configura publisher de META (injected by orderer)
-func SetMETAPublisher(fn func(uint64, []uint32)) {
-	metaPublisher = fn
 }
 
 // SetRequestPreprocessor configura preprocessor customizado
@@ -261,7 +227,6 @@ func AddDirectToBucket(reqMsg *pb.ClientRequest) {
 	}
 	if len(reqMsg.TouchedGroups) > 0 {
 		req.OpID = GenerateOpID(reqMsg)
-		req.GSN = reqMsg.GSN
 	}
 
 	clID := reqMsg.RequestId.ClientId
@@ -284,41 +249,6 @@ func AddDirectToBucket(reqMsg *pb.ClientRequest) {
 	}
 	bucket.Unlock()
 }
-
-// AddSystemMessage adds a SYSTEM message directly to bucket, bypassing Buffer/Watermark.
-// Uses a dedicated linked list append (no index check) to avoid reqID collisions with client requests.
-func AddSystemMessage(reqMsg *pb.ClientRequest) bool {
-	bucketNr := GetBucketNr(reqMsg)
-	if bucketNr < 0 || bucketNr >= len(Buckets) {
-		logger.Error().Int("bucket", bucketNr).Msg("AddSystemMessage: invalid bucket.")
-		return false
-	}
-
-	bucket := Buckets[bucketNr]
-	req := &Request{
-		Msg:      reqMsg,
-		Digest:   Digest(reqMsg),
-		Buffer:   nil,
-		Bucket:   bucket,
-		Verified: true,
-		InFlight: false,
-		Next:     nil,
-		Prev:     nil,
-	}
-
-	// Bypass index entirely — system messages don't need dedup via reqIndex.
-	// Append directly to the linked list.
-	bucket.Lock()
-	bucket.append(req)
-	if bucket.Group != nil {
-		bucket.Group.RequestAdded()
-	}
-	bucket.Unlock()
-
-	return true
-}
-
-
 
 // ReplicaMapper - Mapeia payload para grupos (particionamento por intervalo)
 func ReplicaMapper(payload []byte) []uint32 {
@@ -364,7 +294,7 @@ func keyToGroup(key string) uint32 {
 	// Hash-based uniform distribution
 	h := crc32.ChecksumIEEE([]byte(key))
 	
-	// Get number of data groups (excludes group 0 sequencer)
+	// Get number of data groups (excludes group 0)
 	numDataGroups := uint32(getNumDataGroups())
 	if numDataGroups < 1 {
 		numDataGroups = 1
@@ -428,18 +358,6 @@ func getNumDataGroups() int {
 	return getNumGroups() - 1
 }
 
-// isControlMessage verifica se é mensagem de controle que não deve virar carga
-func isControlMessage(payload []byte) bool {
-	payloadStr := string(payload)
-	if !strings.HasPrefix(payloadStr, "SYSTEM:") {
-		return false
-	}
-	// Mensagens de controle (não entram em bucket)
-	return strings.HasPrefix(payloadStr, "SYSTEM:GSN_RESPONSE") ||
-		strings.HasPrefix(payloadStr, "SYSTEM:ACK") ||
-		strings.HasPrefix(payloadStr, "SYSTEM:NACK")
-}
-
 // Allocates a new Request object from a client request message and adds it by calling Add().
 func AddReqMsg(reqMsg *pb.ClientRequest) *Request {
 	// MultiPaxos preprocessing: se preprocessor está configurado, usa ele
@@ -463,7 +381,6 @@ func AddReqMsg(reqMsg *pb.ClientRequest) *Request {
 	// MultiPaxos: Campos adicionais (só preenchidos se existirem)
 	if len(reqMsg.TouchedGroups) > 0 {
 		req.OpID = GenerateOpID(reqMsg)
-		req.GSN = reqMsg.GSN
 	}
 	
 	return Add(req)

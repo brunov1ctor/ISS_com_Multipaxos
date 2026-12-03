@@ -412,15 +412,7 @@ func (i *mpxInstance) deliverCommit() {
 		return
 	}
 
-	// Grupo 0: mensagens de sistema são processadas pelo Sequencer standalone
-	// (não chegam aqui pois grupo 0 não tem instâncias ISS)
-	if i.bucketId == 0 && GetGlobalMulticastOrderer() != nil {
-		if i.announce != nil { i.announce(i.sn, b, i.lastDigest[:]) }
-		i.closed = true; traceCommit(i.sn, len(b.Requests))
-		return
-	}
-
-	// Entra no log na hora; a ordem de GSN das cross-ops é garantida na entrega (groupDeliverer).
+	// Entra no log na hora; a ordem entre grupos é garantida na entrega (sndeliver.go).
 	if i.announce != nil {
 		i.announce(i.sn, b, i.lastDigest[:])
 	}
@@ -460,12 +452,13 @@ func (i *mpxInstance) ProposeIfDue() {
 	reqs := 0
 	if i.lastVal == nil {
 		if i.groupBucketGroup == nil {
-			if i.bucketId == 0 {
-				fmt.Printf("[MPX] sn=%d PROPOSE-SKIP group=0 reason=groupBucketGroup nil\n", i.sn)
-			}
 			return
 		}
-		rb := i.groupBucketGroup.CutBatch(i.parent.maxBatchSize, i.proposeEvery)
+		wait := i.proposeEvery
+		if mo := GetGlobalMulticastOrderer(); mo != nil && mo.snd != nil && mo.snd.Behind(i.bucketId) {
+			wait = 0 // grupo atrasado segura a entrega por SN: corta o que houver (ou vazio) já
+		}
+		rb := i.groupBucketGroup.CutBatch(i.parent.maxBatchSize, wait)
 		if rb == nil || rb.Message() == nil || len(rb.Message().Requests) == 0 {
 			emptyBatch := &pb.Batch{Requests: nil}
 			val = &pb.MPxValue{Id: &pb.MPxInstanceId{Sn: i.sn, Lead: uint64(membership.OwnID)}, Batch: emptyBatch}
@@ -475,14 +468,6 @@ func (i *mpxInstance) ProposeIfDue() {
 		} else {
 			if !i.validateBatchHomogeneity(rb) { return }
 			batchMsg := rb.Message()
-			// Cross-op validation: every cross-op in the batch must already have a
-			// GSN assigned. A batch may now freely mix cross-ops with single-group
-			// requests (bucketgroup.go packs both opportunistically per round).
-			for _, req := range rb.Requests {
-				if len(req.Msg.TouchedGroups) > 1 && req.Msg.GSN == 0 {
-					rb.Resurrect(); return
-				}
-			}
 			i.lastReqBatch = rb
 			reqs = len(batchMsg.Requests)
 			val = &pb.MPxValue{Id: &pb.MPxInstanceId{Sn: i.sn, Lead: uint64(membership.OwnID)}, Batch: batchMsg}
@@ -654,6 +639,5 @@ func (i *mpxInstance) validateBatchHomogeneity(batch *request.Batch) bool {
 		if req.GetGroupId() != firstGid { batch.Resurrect(); return false }
 	}
 	if firstGid != i.bucketId { batch.Resurrect(); return false }
-	if i.bucketId == 0 && firstGid != 0 { batch.Resurrect(); return false }
 	return true
 }

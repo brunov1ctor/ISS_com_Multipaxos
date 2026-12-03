@@ -5,7 +5,7 @@ Extensão do arcabouço ISS (Insanely Scalable State-Machine Replication), sobre
 O repositório traz dois ordenadores novos, além dos originais do ISS (PBFT, HotStuff e Raft):
 
 - **MultiPaxos:** consenso MultiPaxos com difusão para todas as réplicas (broadcast). É a linha de base dos experimentos.
-- **MultiPaxosMulticast:** cada grupo de réplicas ordena as próprias mensagens com MultiPaxos. As operações que tocam vários grupos (cross-group) recebem um número global (GSN) de um sequenciador tolerante a falhas e são entregues na mesma ordem em todos os grupos.
+- **MultiPaxosMulticast:** cada grupo de réplicas ordena as próprias mensagens com MultiPaxos. Cada nó entrega os números de sequência (SNs) dos seus grupos em ordem, como o ISS entrega o seu log, o que dá uma ordem total global. Uma operação que toca vários grupos (cross-group) é decidida em cada grupo e entregue na maior das posições.
 
 ## Estrutura
 

@@ -15,7 +15,6 @@
 package request
 
 import (
-	"fmt"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -98,32 +97,6 @@ func (bg *BucketGroup) CutBatch(size int, timeout time.Duration) *Batch {
 		return &newBatch
 	}
 
-	// Grupo 0 prioriza mensagens sistêmicas (GSN_REQUEST, META_STREAM)
-	// Only applies in multicast mode (groupMembersGetter configured)
-	isGroup0 := false
-	if groupMembersGetter != nil && len(bg.buckets) > 0 {
-		numGroups := getNumGroups()
-		if numGroups > 0 && bg.buckets[0].id % numGroups == 0 {
-			isGroup0 = true
-		}
-	}
-	
-	// FAST-PATH: Se é Group 0 e há SYSTEM messages, NÃO espera timeout
-	if isGroup0 {
-		fmt.Printf("[CutBatch] Group 0 fast-path, checking %d buckets\n", len(bg.buckets))
-		for _, b := range bg.buckets {
-			sysReq := b.FindSystemRequest()
-			fmt.Printf("[CutBatch] Bucket %d: sysReq=%v\n", b.id, sysReq != nil)
-			if sysReq != nil {
-				b.RemoveNoLock(sysReq)
-				newBatch.Requests = append(newBatch.Requests, sysReq)
-				logger.Debug().Int("bucketId", b.id).Msg("Cut batch with system request (Group 0 - fast path)")
-				return &newBatch
-			}
-		}
-		fmt.Printf("[CutBatch] Group 0: No SYSTEM messages found in any bucket\n")
-	}
-
 	// ========== CSMR BATCH SCHEDULER (demand-aware, no fixed ratio) ==========
 	// Every round packs whatever is actually ready of both kinds instead of picking
 	// one kind per round: cross-ops are collected first (never delayed waiting on
@@ -132,8 +105,7 @@ func (bg *BucketGroup) CutBatch(size int, timeout time.Duration) *Batch {
 	// no cross-op ready at all does the round fall back to the original behaviour of
 	// waiting (with timeout) for single-group requests to accumulate.
 	if groupMembersGetter != nil {
-		// Collect ALL available cross-ops, sorted by GSN, capped by byte budget.
-		// Batching multiple cross-ops per proposal reduces ADeliver serialization points.
+		// Collect ALL available cross-ops, capped by byte budget (one consensus round for many).
 		type crossEntry struct {
 			req    *Request
 			bucket *Bucket
@@ -145,10 +117,6 @@ func (bg *BucketGroup) CutBatch(size int, timeout time.Duration) *Batch {
 			}
 		}
 		if len(allCross) > 0 {
-			// Sort by GSN to maintain ordering
-			sort.Slice(allCross, func(i, j int) bool {
-				return allCross[i].req.Msg.GSN < allCross[j].req.Msg.GSN
-			})
 			// Adaptive cap: limit by total payload size to avoid
 			// oversized ACCEPT messages that exceed gRPC buffers.
 			// ~600 bytes per cross-op, cap at ~32KB total.

@@ -182,13 +182,7 @@ func (o *MultiPaxosOrderer) Init(mgr manager.Manager) {
 		if commitTs == 0 { commitTs = now }
 		announcer.Announce(&mirlog.Entry{Sn: sn, Batch: b, Digest: digest,
 			ShouldRespond: &shouldRespond, ProposeTs: proposeTs, CommitTs: commitTs})
-		o.recordGroupCommit(sn)
-		if len(b.Requests) > 0 && GetGlobalMulticastOrderer() != nil {
-			// A notificação ao proxy sai na entrega (deliverGroup), não aqui.
-			if b.Requests[0].GSN > 0 {
-				GetGlobalMulticastOrderer().RegisterGSNMetadata(b.Requests[0].GSN, b.Requests[0].TouchedGroups)
-			}
-		}
+		o.recordGroupCommit(sn) // a notificação ao proxy sai na entrega (deliverGroup)
 	}
 	fmt.Printf("[MPX] Init ok; cfg: batchSize=%d batchTimeout=%s leaderPolicy=%s\n",
 		o.maxBatchSize, o.proposeEvery, strings.ToLower(config.Config.LeaderPolicy))
@@ -253,8 +247,8 @@ func (o *MultiPaxosOrderer) runSegment(seg manager.Segment) {
 
 	// snOffset é a posição deste grupo no intercalamento global de SN (stride = numGroups).
 	// Broadcast (MultiPaxos simples, sem grupos): stride = nós/líderes paralelos, offset = ID do nó.
-	// Multicast: stride = só grupos de DADOS -- grupo 0 (Sequencer) nunca comita, então não pode
-	// ocupar posição no stride (ver GetDataGroupIndex) ou aquele SN fica vazio pra sempre.
+	// Multicast: stride = só grupos de dados; o grupo 0 (todos os nós) não ocupa posição
+	// (ver GetDataGroupIndex), senão aquele SN ficaria vazio pra sempre.
 	var numGroups, snOffset int32
 	if isBroadcast {
 		numGroups = int32(len(membership.AllNodeIDs()))

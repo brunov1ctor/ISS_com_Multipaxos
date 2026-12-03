@@ -92,7 +92,7 @@ def generate(num_groups: int) -> str:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--num-groups", type=int, required=True,
-                         help="Numero de grupos de dados (SEM o grupo 0/GSN), conforme groups.yml")
+                         help="Numero de grupos de dados (sem o grupo 0), conforme groups.yml")
     parser.add_argument("--out", type=str, default=None,
                          help="Arquivo de saida (default: stdout)")
     args = parser.parse_args()

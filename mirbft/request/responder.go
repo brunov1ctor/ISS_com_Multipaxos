@@ -28,7 +28,7 @@ import (
 	"github.com/hyperledger-labs/mirbft/tracing"
 )
 
-// Prefixo para mensagens internas do protocolo (GSN/META)
+// Prefixo para mensagens internas do protocolo
 var systemPrefix = []byte("SYSTEM:")
 
 // ========================== Instrumentação extra ============================
@@ -107,7 +107,7 @@ func (r *Responder) Start(wg *sync.WaitGroup) {
 		}
 
 		// CSMR: In multicast mode, the proxy handles responses via COMMIT_NOTIFY.
-		// The Responder only responds for group 0 (sequencer) system messages
+		// The Responder only responds for group 0 system messages
 		// or when isMemberFunc is nil (non-multicast mode like PBFT/Raft).
 		if r.isMemberFunc != nil {
 			// Multicast mode: skip responding here — NotifyProxy handles it
@@ -127,7 +127,7 @@ func (r *Responder) Start(wg *sync.WaitGroup) {
 				continue
 			}
 			
-			// Não responda operações internas do protocolo (GSN/META) como se fossem cliente
+			// Não responda operações internas do protocolo como se fossem cliente
 			if bytes.HasPrefix(req.Payload, systemPrefix) {
 				skipped++
 				continue

@@ -247,7 +247,7 @@ type BufferedMultiConnection struct {
 	redial func() pb.Messenger_ListenClient
 
 	// 1 enquanto reconecta: Send descarta em vez de bloquear com o buffer cheio, senão quem
-	// envia a um nó caído (proxy, sequenciador, líder) trava junto.
+	// envia a um nó caído (proxy, líder) trava junto.
 	down int32
 }
 

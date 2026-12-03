@@ -131,10 +131,6 @@ RequestInputChannelBuffer: 1024 # Buffer size of the channels to which gPRC thre
 CrossOpBatchMaxBytes: 32768     # Maximum size (bytes) of a cross-op batch proposed by CutBatchWithMode.
                                 # 0 or unset falls back to 32768 (32KB).
 
-SequencerHeartbeatMs: 100       # Leader heartbeat period for the GSN sequencer's failover election.
-                                # 0 or unset falls back to 100ms.
-SequencerElectionTimeoutMs: 500 # Min follower election timeout for the GSN sequencer (randomized [min,2*min]).
-                                # 0 or unset falls back to 500ms.
 
 BatchVerifier: sequential       # Determines how the requests in a batch are verified.
                                 # Possible values: sequential:

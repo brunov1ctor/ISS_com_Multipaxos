@@ -75,7 +75,7 @@ func (gs *GroupState) delete(key string) bool {
 // addBalance soma delta ao int64 (big-endian) armazenado em key e devolve o novo valor.
 // Sem atomicidade/rollback entre grupos -- ver limitação documentada no plano: débito e
 // crédito de um Transfer aplicam incondicionalmente, cada um na sua réplica, só com ordem
-// relativa consistente garantida pelo GSN (groupDeliverer), não uma transação 2PC.
+// relativa consistente garantida pela entrega por SN (sndeliver.go), não uma transação 2PC.
 func (gs *GroupState) addBalance(key string, delta int64) []byte {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
@@ -143,38 +143,30 @@ var lastApplied = map[uint32]int32{} // groupID -> maior SN já aplicado
 // SN (ramos <-commitCh e <-t.C podem ambos acabar chamando pro mesmo SN).
 func (o *MultiPaxosOrderer) applyEntryInOrder(groupID uint32, sn int32, batch *pb.Batch) {
 	lastAppliedMu.Lock()
-	if sn <= lastApplied[groupID] {
+	if last, ok := lastApplied[groupID]; ok && sn <= last {
 		lastAppliedMu.Unlock()
 		return
 	}
 	lastApplied[groupID] = sn
 	lastAppliedMu.Unlock()
 
+	// Multicast: a entrega vem do log, em ordem de SN (log.EntriesOf, ver Init do multicast).
+	if mo := GetGlobalMulticastOrderer(); mo != nil && mo.snd != nil {
+		return
+	}
 	if batch == nil || len(batch.Requests) == 0 {
 		return
 	}
-	// Multicast: a entrega passa pelo entregador do grupo (ordem de GSN).
-	if mo := GetGlobalMulticastOrderer(); mo != nil {
-		if d := mo.groupDeliverer(groupID); d != nil {
-			leader := false
-			if inst, ok := o.dispatcher.load(sn); ok && inst != nil {
-				inst.mu.Lock()
-				leader = inst.leader == membership.OwnID
-				inst.mu.Unlock()
-			}
-			d.Push(sn, batch, leader)
-			return
-		}
+	ApplyBatch(groupID, sn, batch) // broadcast
+}
+
+// isLeaderOf: este nó foi o líder do SN (só ele notifica o proxy no benchmark).
+func (o *MultiPaxosOrderer) isLeaderOf(sn int32) bool {
+	inst, ok := o.dispatcher.load(sn)
+	if !ok || inst == nil {
+		return false
 	}
-	if mo := GetGlobalMulticastOrderer(); mo != nil && mo.gdeliver != nil {
-		for _, req := range batch.Requests {
-			if req != nil && req.GSN > 0 {
-				mo.gdeliver.OnCommit(req)
-			}
-		}
-	}
-	results := ApplyBatch(groupID, sn, batch)
-	if len(results) > 0 && GetGlobalMulticastOrderer() != nil {
-		GetGlobalMulticastOrderer().NotifyProxy(batch, sn, results)
-	}
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	return inst.leader == membership.OwnID
 }

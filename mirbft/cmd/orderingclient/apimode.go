@@ -71,8 +71,8 @@ comandos:
   delete [groupID] <key>                   -- apaga key (idempotente -- nao e erro apagar
                                             -- chave inexistente). Com/sem groupID: mesma
                                             -- regra de put/get
-  multicast <grupo[,grupo...]> <mensagem>  -- multicast da mensagem para o(s) grupo(s). A ordem
-                                            -- (local/global) e do sistema: --order no deploy
+  multicast <grupo[,grupo...]> <mensagem>  -- multicast da mensagem para o(s) grupo(s), em
+                                            -- ordem total global
   transfer <fromGroup> <fromKey> <toGroup> <toKey> <amount>
                                             -- move amount de fromKey (fromGroup) pra toKey (toGroup)
   overload <protocolo|grupo> <duracaoSegundos> [--api <tamanhoConjunto> [--write <pct>]

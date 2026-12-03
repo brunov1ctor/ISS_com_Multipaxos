@@ -56,7 +56,11 @@ var (
 	// Guarded by entryPublishLock
 	firstEmptySN int32 = 0
 
-	// Guards logSubscribers, logSubscribersOutOfOrder, entrySubscribers and firstEmptySN
+	// In-order subscribers that only receive some sequence numbers (see EntriesOf).
+	// Guarded by entryPublishLock
+	filteredSubscribers = make([]*filteredSubscriber, 0)
+
+	// Guards logSubscribers, logSubscribersOutOfOrder, entrySubscribers, filteredSubscribers and firstEmptySN
 	entryPublishLock = sync.Mutex{}
 
 	// The most recent stable checkpoint.
@@ -158,6 +162,42 @@ func EntriesOutOfOrder() chan *Entry {
 	entryPublishLock.Unlock()
 
 	return newChan
+}
+
+// filteredSubscriber recebe, em ordem e sem buracos, só os SNs aceitos por mine, com cursor
+// próprio (não mexe em firstEmptySN, que o Manager usa para as épocas).
+type filteredSubscriber struct {
+	ch   chan *Entry
+	mine func(sn int32) bool
+	next int32
+}
+
+// EntriesOf devolve um canal com as entradas cujos SNs mine aceita, na ordem dos SNs: a entrada
+// sn só sai depois de todas as anteriores aceitas (multicast: os SNs dos grupos do nó).
+// mine precisa aceitar algum SN a cada poucos; um SN não aceito é pulado sem esperar.
+func EntriesOf(mine func(sn int32) bool) chan *Entry {
+	s := &filteredSubscriber{ch: make(chan *Entry, entryChannelCapacity), mine: mine}
+	entryPublishLock.Lock()
+	filteredSubscribers = append(filteredSubscribers, s)
+	publishFiltered(s)
+	entryPublishLock.Unlock()
+	return s.ch
+}
+
+// publishFiltered envia ao assinante as entradas aceitas a partir do cursor dele, até o primeiro
+// SN aceito ainda sem entrada. entryPublishLock precisa estar travado.
+func publishFiltered(s *filteredSubscriber) {
+	for {
+		for !s.mine(s.next) {
+			s.next++
+		}
+		e, ok := entries.Load(s.next)
+		if !ok {
+			return
+		}
+		publishEntry(e.(*Entry), []chan *Entry{s.ch})
+		s.next++
+	}
 }
 
 // Blocks until entry with sequence number sn and all previous entries are committed.
@@ -286,6 +326,10 @@ func publishEntries() {
 		}
 
 		firstEmptySN++
+	}
+
+	for _, s := range filteredSubscribers {
+		publishFiltered(s)
 	}
 }
 

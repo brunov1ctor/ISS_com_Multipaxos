@@ -140,28 +140,7 @@ func handleMessage(msg *pb.ProtocolMessage, srv pb.Messenger_ListenServer) (fini
 			}
 		}
 	case *pb.ProtocolMessage_GsnReqForward:
-		req := m.GsnReqForward.Req
-		if req != nil && len(req.Payload) > 0 {
-			payload := string(req.Payload)
-			if len(payload) >= 20 && payload[:20] == "SYSTEM:GSN_RESPONSE:" {
-				OrdererMsgHandler(msg)
-				return false
-			}
-			if len(payload) >= 18 && payload[:18] == "SYSTEM:GSN_REQUEST:" {
-				OrdererMsgHandler(msg)
-				return false
-			}
-			if len(payload) >= 19 && payload[:19] == "SYSTEM:META_STREAM:" {
-				OrdererMsgHandler(msg)
-				return false
-			}
-			if len(payload) >= 21 && payload[:21] == "SYSTEM:COMMIT_NOTIFY:" {
-				fmt.Printf("[MESSENGER][ROUTE] COMMIT_NOTIFY -> OrdererMsgHandler\n")
-				OrdererMsgHandler(msg)
-				return false
-			}
-		}
-		// All GsnReqForward data requests go to OrdererMsgHandler (bypasses client Buffer/watermark)
+		// Encaminhamentos entre nós (cópias, COMMIT_NOTIFY, SN_POS): vão ao orderer.
 		OrdererMsgHandler(msg)
 	case *pb.ProtocolMessage_Close:
 		logger.Info().Int32("peerId", msg.SenderId).Msg("Connection closed by gRPC client.")

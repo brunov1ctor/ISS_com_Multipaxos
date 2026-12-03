@@ -93,13 +93,6 @@ func HandleRequest(req *pb.ClientRequest) {
 	fmt.Printf("[HANDLE-REQ][ENTRY] clientId=%d clientSn=%d groupId=%d payload=%s\n", 
 		rid.GetClientId(), rid.GetClientSn(), req.GroupId, string(payloadPreview))
 	
-	// GSN_RESPONSE não deve entrar no fluxo normal
-	// Deve ser processado diretamente pelo HandleMessage do multicast orderer
-	if len(req.Payload) > 0 && string(req.Payload[:min(len(req.Payload), 20)]) == "SYSTEM:GSN_RESPONSE:" {
-		fmt.Printf("[HANDLE-REQ] GSN_RESPONSE detected, should be handled by HandleMessage, dropping\n")
-		return
-	}
-	
 	tracing.MainTrace.Event(tracing.REQ_RECEIVE, int64(rid.GetClientId()), int64(rid.GetClientSn()))
 	
 	// Preprocessor customizado (ex: atomic multicast)

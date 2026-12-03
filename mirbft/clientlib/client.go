@@ -213,7 +213,7 @@ func (c *Client) DeleteAuto(key string) (bool, error) {
 
 // Transfer move amount de fromKey (no grupo fromGroup) pra toKey (no grupo toGroup). Ver
 // limitação documentada no plano: sem atomicidade/rollback entre grupos -- débito e crédito
-// aplicam incondicionalmente, só com ordem relativa consistente garantida (via GSN/ADeliver).
+// aplicam incondicionalmente, só com ordem relativa consistente garantida (entrega por SN nos nós).
 func (c *Client) Transfer(fromGroup uint32, fromKey string, toGroup uint32, toKey string, amount int64) error {
 	groups := []uint32{fromGroup, toGroup}
 	if fromGroup > toGroup {
@@ -223,10 +223,8 @@ func (c *Client) Transfer(fromGroup uint32, fromKey string, toGroup uint32, toKe
 	return err
 }
 
-// Multicast envia payload para o grupo. A ordem (local ou global) é do sistema, definida no
-// deploy (TotalOrder no config dos nós), não pelo cliente. Payloads no formato
-// da API (PUT/GET...) são aplicados na máquina de estados; os demais só são ordenados e
-// entregues (log GDELIVER nos nós, no modo global).
+// Multicast envia payload para o grupo, em ordem total global. Payloads no formato da API
+// (PUT/GET...) são aplicados na máquina de estados; os demais só são ordenados e entregues.
 func (c *Client) Multicast(groupID uint32, payload []byte) (*pb.ClientResponse, error) {
 	return c.MulticastGroups([]uint32{groupID}, payload)
 }
