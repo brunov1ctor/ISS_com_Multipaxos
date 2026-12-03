@@ -14,12 +14,10 @@ _PHASE_SHORT = {
     Phase.CLIENT_SEND:    "REQ",
     Phase.BUCKET_ASSIGN:  "BKT",
     Phase.BATCH_CUT:      "CUT",
-    Phase.GSN_ASSIGN:     "GSN",
     Phase.ACCEPT:         "ACC",
     Phase.ACCEPTED:       "ACKD",
     Phase.COMMIT:         "CMT",
     Phase.COMMIT_NOTIFY:  "NTFY",
-    Phase.ADELIVER:       "ADLV",
     Phase.CHECKPOINT:     "CKPT",
     Phase.VIEW_CHANGE:    "VIEW",
     Phase.RETRANSMIT:     "RTXM",
@@ -155,14 +153,6 @@ class EventLogPanel(QWidget):
 
         elif phase == Phase.COMMIT_NOTIFY:
             # "Proxy Node X responde a Cliente Y"
-            parts = detail.split("\n")
-            return parts[0].strip() if parts else ""
-
-        elif phase == Phase.ADELIVER:
-            parts = detail.split("\n")
-            return parts[0].strip()[:45] if parts else ""
-
-        elif phase == Phase.GSN_ASSIGN:
             parts = detail.split("\n")
             return parts[0].strip() if parts else ""
 

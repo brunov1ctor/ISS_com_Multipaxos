@@ -145,23 +145,12 @@ class ControlBar(QWidget):
              "No 2o lote proposto, o lider da instancia cai DE VEZ antes do\n"
              "ACCEPT (some da tela). Como no codigo Go, os grupos de dados\n"
              "nao trocam de lider: o grupo dele para de ordenar e os outros\n"
-             "grupos seguem. Queda de seguidor nao para o grupo. Nao derruba\n"
-             "o lider do sequenciador (G0), que tem cenario proprio."),
-            ("seq_failover", "Falha do lider do sequenciador (G0)",
-             "Na 3a mensagem com GSN (1a: reserva; 2a: so META), o lider do\n"
-             "grupo 0 para de responder. Os demais elegem um novo lider: cada voto leva a\n"
-             "maior reserva de GSN que o no confirmou e o maior META que viu.\n"
-             "O novo lider retoma logo apos a maior reserva da maioria (sem\n"
-             "palpite) e declara pulados os GSNs sem META (META_SKIP).\n"
-             "Se o no tambem lidera grupos de dados, esses grupos param,\n"
-             "como no Go (grupos de dados nao trocam de lider).\n"
-             "Vale a cada execucao (sobrevive ao Reset). Desmarque e marque\n"
-             "de novo para derrubar tambem o novo lider (na 3a dele)."),
+             "grupos seguem. Queda de seguidor nao para o grupo."),
             ("cross_group", "Forcar cross-group",
              "Forca toda nova requisicao a ser cross-group (tocar 2 grupos\n"
              "distintos), em vez de sortear aleatoriamente pela taxa\n"
              "configurada (cross_op_pct). Util para ver sempre o fluxo\n"
-             "completo com GSN/META/ADeliver, sem esperar o sorteio."),
+             "completo da cross-op (copias, POS, entrega na maior posicao)."),
             ("checkpoint_force", "Checkpoint a cada commit",
              "Forca um CHECKPOINT depois de toda unica decisao, em vez de\n"
              "esperar o intervalo normal (checkpoint_interval dividido\n"
@@ -171,13 +160,12 @@ class ControlBar(QWidget):
              "voce ver o evento sem esperar. No MultiPaxosMulticastOrderer,\n"
              "um checkpoint so permite truncar o log do grupo -- nao troca\n"
              "lider nem redistribui buckets (grupos sao estaticos)."),
-            ("adeliver_block", "ADeliver bloqueado",
-             "Cenario didatico: um unico pedido cross-group por vez. O META\n"
-             "do GSN chega ATRASADO a um dos dois grupos: ele decide a copia\n"
-             "dele (ACCEPT/COMMIT), mas o ADeliver bloqueia ('missing META')\n"
-             "e o commit fica retido (BufferCommit). Quando o META chega, o\n"
-             "drainBuffer libera, o batch e anunciado e o grupo abre a proxima\n"
-             "SN. O outro grupo entrega normalmente e responde ao cliente."),
+            ("commit_atrasado", "Ordem global: COMMIT atrasado",
+             "Envia sozinho put x / put y / get x / get y em dois grupos (G1 e G3)\n"
+             "e atrasa o 1o COMMIT de G3 para um no que esta nos dois (Node 1).\n"
+             "O Node 1 espera o SN de G3 antes de aplicar get x, e os nos 0 e 1\n"
+             "aplicam na mesma ordem (ordem global).\n"
+             "Clique nos nos para comparar. De Reset para ver desde o inicio."),
             ("batch_resurrect", "Batch Resurrect",
              "No 2o lote proposto, simula uma instancia desistindo de\n"
              "esperar quorum para uma posicao do log (mecanismo real de\n"

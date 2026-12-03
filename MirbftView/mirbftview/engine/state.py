@@ -5,7 +5,7 @@ from mirbftview.protocol.types import (
 )
 from mirbftview.protocol.epoch import EpochManager
 from mirbftview.protocol.batch import BatchCutter
-from mirbftview.protocol.delivery import AtomicDelivery, ProxyState
+from mirbftview.protocol.delivery import ProxyState
 from mirbftview.protocol.viewchange import ViewChangeManager
 
 
@@ -24,10 +24,10 @@ class SimState:
         #   viewChangeTimeouts=60000ms, leaderPolicies="Single" (generate-local-config.sh)
         #   orderers="MultiPaxosMulticast", nodeToLeaderRatios=1
         num_peers = 5
-        self.nodes = [Node(i, f"Node {i}", [0]) for i in range(num_peers)]
+        self.nodes = [Node(i, f"Node {i}", []) for i in range(num_peers)]
         self.clients = [Client(i, f"Cliente {i}") for i in range(4)]
         self.groups = [
-            Group(0, "Sequenciador (G0)", list(range(num_peers))),
+            Group(0, "(sem uso)", []),   # mantém st.groups[gid] indexado pelo id
             Group(1, "Dados G1", [0, 1, 2]),
             Group(2, "Dados G2", [2, 3, 4]),
             Group(3, "Dados G3", [0, 4, 1]),
@@ -44,15 +44,12 @@ class SimState:
         self.num_buckets = 16
         self.segment_length = 16  # segmentLengths=16
         self.batch_size = 4096  # batchsizes=4096
-        self.batch_timeout_ticks = 10 * 62  # timeout do CutBatch: 10 s simulados (62 ticks = 1 s)
+        self.batch_timeout_ticks = 5 * 62  # timeout do CutBatch: 5 s simulados (62 ticks = 1 s)
         # Intervalo de checkpoint (a cada N commits), independente de época/líder:
         # o MultiPaxosMulticastOrderer não redistribui buckets nem troca líder
         # em checkpoints, só permite truncar o log.
         self.checkpoint_interval = 16 * num_peers
         self.cross_op_pct = 0.3  # workload param (não no generate-config)
-        # TotalOrder do config (deploy.sh --order): "local" = só cross-op recebe GSN + META;
-        # "global" = TODO pedido, inclusive de um grupo só, recebe GSN + META (Défago et al. 2004).
-        self.total_order = "local"
         # crossOpGroupWeightsList do generate-local-config.sh ("2:100" = todo cross-op
         # toca exatamente 2 grupos; ex.: "2:70,3:25,4:5" mistura 2, 3 e 4 grupos).
         self.cross_op_group_weights = "2:100"
@@ -63,10 +60,12 @@ class SimState:
 
     def _init_counters(self):
         self.client_sn = 0
-        self.gsn = 0
-        self.seq_leader = None  # sequenciador (grupo 0) re-inicializado em engine/sequencer.ensure_seq
         self.down_nodes: set = set()   # nós que caíram (crash-stop), ver engine/failure.py
         self.scen_seen: dict = {}      # cenário -> lotes já vistos (ver tick._scenario_fires)
+        self.node_log: dict = {}       # nó -> operações aplicadas, na ordem dele (engine/node_log.py)
+        self.node_held: dict = {}      # (nó, grupo) -> COMMITs atrasados pelo cenário
+        self.node_dec: dict = {}       # nó -> estado da entrega por SN (ordem global)
+        self.order_demo: int = 0       # próximo comando do cenário "COMMIT atrasado"
         self.scen_done: set = set()    # cenários que já dispararam nesta execução
         self.fail_anim: dict = {}      # nó -> tick em que caiu (animação tremer/sumir)
         for n in getattr(self, "nodes", []):
@@ -82,10 +81,6 @@ class SimState:
         # continua global só para o contador agregado exibido na tela (soma de todos os grupos).
         self.group_commit_count: dict[int, int] = {}
         self.group_last_checkpoint_sn: dict[int, int] = {}
-        # META stream: historico de publicacoes GSN -> grupos
-        self.meta_stream: list[dict] = []  # [{gsn, groups, published_by}]
-        # Entrega em ordem global por nó (GlobalDeliverer, ver protocol/delivery.py)
-        self.global_deliver: dict = {}
         # GroupState.data da API de cliente (ver orderer/statemachine.go) -- UM mapa chave->valor
         # POR GRUPO, aplicado só depois do commit (phase_commit_notify), nunca antes. Separado de
         # group_commit_count/checkpoints: aquilo é o LOG (quantos SNs já comitaram), isto é a
@@ -119,7 +114,7 @@ class SimState:
         # (nó, bucket) -> tick em que chegou a última cross-op àquele bucket (pulso na UI)
         self.cross_pulse: dict = {}
         # Commit history for visual chain
-        self.commit_history: list[dict] = []  # [{sn, leader, epoch, hash, is_cross, gsn}]
+        self.commit_history: list[dict] = []  # [{sn, leader, epoch, hash, is_cross}]
         # Scenarios toggles
         self.scenarios: dict[str, bool] = {}
         # Pipeline: itens ativos = INSTÂNCIAS de Paxos (uma por grupo, sempre presentes depois
@@ -144,15 +139,6 @@ class SimState:
         # Histórico de SNs por grupo (janelinha "SNs por grupo"): group_id -> lista de
         # {"sn", "leader", "born" (tick de criação), "inst" (a própria instância)}
         self.sn_history: dict = {}
-        # Requests genuinamente bloqueadas pelo ADeliver (BufferCommit real):
-        # group_id -> lista de RequestInfo aguardando o GSN anterior daquele
-        # grupo ser entregue. Não fazem parte de active_requests enquanto
-        # bloqueadas — o tick.py as libera quando outro commit do mesmo
-        # grupo roda _try_deliver de novo e desbloqueia a fila.
-        self.blocked_requests: dict[int, list[RequestInfo]] = {}
-        # Cenário 'ADeliver bloqueado': META que chega atrasado a um grupo
-        #   {gsn, group, nodes, state: 'held'|'sent', wait, age}
-        self.meta_late: list[dict] = []
         self.pipeline_size: int = 3
         # Steady-state: após primeiro PREPARE/PROMISE, pula direto para ACCEPT
         self.prepared: bool = False
@@ -188,8 +174,7 @@ class SimState:
     def rebuild_managers(self):
         """(Re)cria os managers do protocolo com base na topologia atual."""
         all_node_ids = [n.id for n in self.nodes]
-        # Só os grupos de dados (id != 0) têm log próprio; o grupo 0
-        # (sequenciador) não roda MultiPaxos, é tratado à parte (phase_gsn_assign).
+        # Só os grupos de dados (id != 0) têm log próprio.
         data_groups = {g.id: g.members for g in self.groups if g.id != 0}
         self.epoch_mgr = EpochManager(
             groups=data_groups,
@@ -203,7 +188,6 @@ class SimState:
             b: BatchCutter(b, self.batch_size, self.batch_timeout_ticks)
             for b in range(self.num_buckets)
         }
-        self.delivery = AtomicDelivery()
         self.proxy = ProxyState()
         self.view_change_mgr = ViewChangeManager(all_node_ids, self.view_change_timeout)
         self.epoch_mgr.down = getattr(self, "down_nodes", set())
@@ -220,9 +204,6 @@ class SimState:
         self.scenarios = kept_scenarios
         self.node_buckets = {}
         self.commit_history = []
-        self.meta_stream = []
-        self.meta_late = []
-        self.global_deliver = {}
         self.batch_fill = {}
         self.batch_timeout_counter = {}
         self.batch_ready = {}

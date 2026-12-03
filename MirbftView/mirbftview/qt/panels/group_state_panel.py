@@ -1,9 +1,6 @@
 """GroupStatePanel — GroupState.data: a tabela chave->valor de um grupo (ver
-orderer/statemachine.go), com um dropdown pra escolher qual grupo ver. Substitui o antigo
-GlobalOrderPanel (ADeliver) neste slot -- a pedido: a API de cliente (put/get/transfer) é agora
-o foco principal, então o que fica visível por padrão é o dado de verdade que ela grava, não só
-o mecanismo de entrega cross-group (esse continua existindo em protocol/delivery.py e dá pra
-voltar a mostrar GlobalOrderPanel se precisar).
+orderer/statemachine.go), com um dropdown pra escolher qual grupo ver: o dado que a API de
+cliente (put/get/transfer) grava.
 """
 
 from PySide6.QtWidgets import QWidget, QSizePolicy, QComboBox

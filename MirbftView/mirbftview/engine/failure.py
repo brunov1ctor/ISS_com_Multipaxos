@@ -2,8 +2,7 @@
 
 Um nó que cai para de responder até o Reset: não envia nem recebe mensagens. Como no Go:
 - seguidor caído: o grupo segue com a maioria restante;
-- líder de grupo de dados caído: o grupo para (não há troca de líder nos grupos de dados);
-- líder do sequenciador (G0) caído: o G0 elege outro (engine/sequencer.py).
+- líder de grupo de dados caído: o grupo para (não há troca de líder nos grupos de dados).
 Na tela ele treme, desbota e some (ver qt/canvas/draw_nodes.py).
 """
 
@@ -30,8 +29,6 @@ def kill_node(st, nid: int, reason: str):
     for n in st.nodes:
         if n.id == nid:
             n.is_alive = False
-    if getattr(st, "seq_down", None) is not None:
-        st.seq_down.add(nid)
     st.epoch_mgr.down = st.down_nodes
     try:
         st.view_change_mgr.kill_node(nid)

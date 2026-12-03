@@ -140,7 +140,7 @@ def _bubble_for_msg(sim, msg):
         MsgType.ACCEPTED: f"handleAccepted()\n[{phase_name}] sn={msg.sn} quorum++",
         MsgType.COMMIT: f"handleCommit()\n[{phase_name}] sn={msg.sn} -> log",
         MsgType.COMMIT_NOTIFY: f"outputProcessing()\n[{phase_name}] COMMIT_NOTIFY",
-        MsgType.META_STREAM: f"handleMETA()\n[{phase_name}] GSN publicado",
+        MsgType.SN_POS: f"OnPos()\n[{phase_name}] posicao da cross-op",
         MsgType.CHECKPOINT: f"handleCheckpoint()\n[{phase_name}] watermarks",
         MsgType.VIEW_CHANGE: f"handleViewChange()\n[{phase_name}] ballot={msg.ballot}",
         MsgType.NEW_VIEW: f"handleNewView()\n[{phase_name}] lider confirmado",
@@ -207,7 +207,7 @@ def _proxy_formula_text(sim, msg) -> str:
     touched = sorted(set(groups))
     lines.append("")
     if len(touched) > 1:
-        lines.append(f"cross-group {touched} -> GSN")
+        lines.append(f"cross-group {touched}: uma copia por grupo")
     else:
         lines.append(f"single-group G{touched[0] if touched else snap['group_id']}")
     return "\n".join(lines)

@@ -13,13 +13,9 @@ from mirbftview.qt.simulation import Simulation, Phase, MsgType
 from mirbftview.qt.canvas._constants import MSG_COLORS
 from mirbftview.qt.canvas.draw_nodes import (
     draw_groups, draw_connections, draw_nodes, draw_clients,
-    draw_sequencer_glow, draw_meta_broadcast_lines,
 )
 from mirbftview.qt.canvas.draw_messages import (
     assign_msg_colors, get_active_msg_color, draw_messages,
-)
-from mirbftview.qt.canvas.draw_hud import (
-    draw_gsn_meta_panel, draw_adeliver_panel,
 )
 from mirbftview.qt.canvas.thought_bubbles import (
     update_thought_bubbles, draw_thought_bubbles,
@@ -454,6 +450,9 @@ class NetworkCanvas(QWidget):
                 py = 10
             if py + popup_h > h_canvas - 10:
                 py = h_canvas - popup_h - 10
+        # Nunca sai do canvas, mesmo quando não cabe em nenhum dos lados do ponto clicado.
+        px = max(10, min(px, w_canvas - popup_w - 10))
+        py = max(10, min(py, h_canvas - popup_h - 10))
 
         self._popup_widget.setGeometry(int(px), int(py), int(popup_w), int(popup_h))
         self._popup_widget.show()
@@ -536,39 +535,6 @@ class NetworkCanvas(QWidget):
                 best_msg = msg
         return best_msg
 
-    def _gsn_panel_rect(self) -> QRectF:
-        """Retângulo do painel 'GSN Sequencer' (mesma fórmula de draw_hud.py
-        draw_gsn_meta_panel), usado para hit-test do clique."""
-        return QRectF()  # painel removido da tela: sem área de clique
-        if self.sim.gsn <= 0 and not self.sim.meta_stream:
-            return QRectF()  # painel oculto (sem pedidos cross-group)
-        meta = self.sim.meta_stream
-        visible_meta = meta[-5:] if meta else []
-        n_entries = max(len(visible_meta), 1)
-        box_w, box_x, box_y, line_h = 220, 10, 10, 16
-        box_h = line_h * 3 + n_entries * 22 + 16
-        return QRectF(box_x, box_y, box_w, box_h)
-
-    def _adeliver_panel_rect(self) -> QRectF:
-        """Retângulo do painel 'ADeliver (por grupo)' (mesma fórmula de
-        draw_hud.py draw_adeliver_panel), usado para hit-test do clique."""
-        return QRectF()  # painel removido da tela
-        dlv = self.sim.delivery
-        if (not dlv or not dlv._last_delivered_gsn
-                or (self.sim.gsn <= 0 and not self.sim.meta_stream)):
-            return QRectF()
-        groups_with_data = sorted(dlv._last_delivered_gsn.keys())
-
-        meta = self.sim.meta_stream
-        visible_meta = meta[-5:] if meta else []
-        n_entries = max(len(visible_meta), 1)
-        gsn_box_h = 16 * 3 + n_entries * 22 + 16
-
-        box_w, box_x, line_h = 220, 10, 18
-        box_y = 10 + gsn_box_h + 8
-        box_h = line_h + len(groups_with_data) * 24 + 12
-        return QRectF(box_x, box_y, box_w, box_h)
-
     def _is_over_config(self, pos: QPointF) -> bool:
         for child in self.children():
             if hasattr(child, 'isVisible') and child.isVisible() and hasattr(child, 'geometry'):
@@ -617,8 +583,6 @@ class NetworkCanvas(QWidget):
                 else:
                     self._drag_offset = self._client_pos[id_] - scene_pos
                 self.setCursor(Qt.ClosedHandCursor)
-            elif self._gsn_panel_rect().contains(event.position()) or self._adeliver_panel_rect().contains(event.position()):
-                self._dragging = None
             else:
                 msg = self._hit_test_message(event.position())
                 if not msg:
@@ -655,12 +619,8 @@ class NetworkCanvas(QWidget):
         else:
             hit = self._hit_test(event.position())
             msg = self._hit_test_message(event.position()) if not hit else None
-            panel_hit = False
-            if not (hit or msg):
-                panel_hit = (self._gsn_panel_rect().contains(event.position())
-                             or self._adeliver_panel_rect().contains(event.position()))
             eye = self._eye_at(event.position()) is not None
-            self.setCursor(Qt.PointingHandCursor if (hit or msg or panel_hit or eye) else Qt.ArrowCursor)
+            self.setCursor(Qt.PointingHandCursor if (hit or msg or eye) else Qt.ArrowCursor)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
@@ -681,10 +641,6 @@ class NetworkCanvas(QWidget):
                 msg = self._hit_test_message(event.position())
                 if msg:
                     self._open_msg_inspect(msg, event.position())
-                elif self._gsn_panel_rect().contains(event.position()):
-                    self._open_gsn_inspect(event.position())
-                elif self._adeliver_panel_rect().contains(event.position()):
-                    self._open_adeliver_inspect(event.position())
                 elif self._hit_test(event.position()):
                     pass  # 2º release de um duplo-clique no mesmo nó/cliente -- já tratado acima
                 else:
@@ -697,68 +653,6 @@ class NetworkCanvas(QWidget):
         super().mouseReleaseEvent(event)
 
     # ─── Inspect popups ───────────────────────────────────────────────────
-
-    def _open_gsn_inspect(self, pos):
-        """Struct real do Sequenciador (orderer/sequencer.go), populada com
-        os valores atuais da simulacao — mesmo espirito do popup de mensagem:
-        a caixa 'GSN Sequencer' e uma metafora visual (fichas/senhas), o
-        popup mostra os campos como eles existem de fato no codigo Go."""
-        self._cancel_client_command()
-        sim = self.sim
-        members = sim.groups[0].members if sim.groups else []
-        leader = min(members) if members else 0
-
-        recent_meta = sim.meta_stream[-8:]
-        metadata = "{" + ", ".join(f"{e['gsn']}: {e['groups']}" for e in recent_meta) + "}" if recent_meta else "{}"
-
-        last_delivered = {}
-        pending_queue = {}
-        if sim.delivery:
-            last_delivered = dict(sim.delivery._last_delivered_gsn)
-            for gid, entries in sim.delivery._pending.items():
-                pend = sorted(e.gsn for e in entries if not e.delivered)
-                if pend:
-                    pending_queue[gid] = pend
-        lastdeliv_str = "{" + ", ".join(f"{g}: {v}" for g, v in sorted(last_delivered.items())) + "}" if last_delivered else "{}"
-        queue_str = "{" + ", ".join(f"{g}: {v}" for g, v in sorted(pending_queue.items())) + "}" if pending_queue else "{}"
-
-        lines = [
-            "--- Sequencer (orderer/sequencer.go) ---",
-            f"nextGSN: {sim.gsn + 1}",
-            f"metadata: {metadata}",
-            f"groupGSNQueue: {queue_str}",
-            f"lastDeliveredGSN: {lastdeliv_str}",
-            f"members: {members}",
-            f"leader: {leader}",
-            "term: 0 (eleicao nao simulada aqui)",
-            "status: leader (idem)",
-        ]
-        self._show_debug_popup(lines, pos)
-
-    def _open_adeliver_inspect(self, pos):
-        """Struct real da entrega atômica por grupo (aDeliverInternal em
-        orderer/sequencer.go: lastDeliveredGSN[groupID] e groupGSNQueue
-        [groupID]), populada com os valores atuais desta simulação — a
-        caixa 'ADeliver (por grupo)' é a metáfora visual, o popup mostra
-        os campos como eles existem de fato no código Go."""
-        self._cancel_client_command()
-        sim = self.sim
-        dlv = sim.delivery
-        if not dlv:
-            return
-        groups_with_data = sorted(dlv._last_delivered_gsn.keys())
-
-        lines = ["--- ADeliver / aDeliverInternal (orderer/sequencer.go) ---"]
-        for gid in groups_with_data:
-            last = dlv._last_delivered_gsn.get(gid, 0)
-            pending = dlv._pending.get(gid, [])
-            queue_repr = [f"{e.gsn}{'*' if e.committed else ''}" for e in pending]
-            n_blocked = len(sim.blocked_requests.get(gid, []))
-            lines.append(f"G{gid}.lastDeliveredGSN: {last}")
-            lines.append(f"G{gid}.groupGSNQueue: {queue_repr}")
-            lines.append(f"G{gid}.requestsBloqueadas: {n_blocked}")
-        lines.append("(* = ja commitado, ainda atras de um GSN anterior)")
-        self._show_debug_popup(lines, pos)
 
     def _open_inspect(self, hit, pos):
         self._cancel_client_command()  # abrir outro popup fecha o balão do cliente, se tinha um
@@ -793,45 +687,55 @@ class NetworkCanvas(QWidget):
         member_of = [g.id for g in self.sim.groups if g.id != 0 and node_id in g.members]
         if member_of and not roles:
             roles.append("\U0001f465 PARTICIPANTE dos grupos " + ", ".join(f"G{g}" for g in member_of))
-        role = "; ".join(roles) if roles else "Ocioso"
         lines = [
             f"\u2500\u2500 {node.name} \u2500\u2500",
             f"Estado: {'\U0001f7e2 Ativo' if node.is_alive else '\U0001f534 Falhou'}",
-            f"Papel atual: {role}",
+            f"Papel atual: {roles[0] if roles else 'Ocioso'}",
+            *[f"             {r}" for r in roles[1:]],
             f"Grupos: {', '.join(groups)}",
         ]
-        lines += self._inspect_sequencer_state(node_id, member_of)
+        lines += self._inspect_applied(node_id)
         return lines, C["accent"]
 
-    def _inspect_sequencer_state(self, node_id, member_of):
-        """Estado do Sequencer que CADA nó guarda em memória (sequencer.go): metadata,
-        groupGSNQueue, lastDeliveredGSN e pendingCommits. O META é transmitido a todos os nós,
-        então o simulador mantém uma só cópia, que vale para todos; a fila, a última entrega e os
-        commits guardados aparecem só para os grupos DESTE nó."""
+    def _inspect_applied(self, node_id):
+        """Operações aplicadas por este nó, na ordem dele, e o que difere dos outros nós."""
+        from mirbftview.qt.panels._helpers import command_summary
+
+        def nome(e):
+            return command_summary(e["payload"]) or e["label"]
+
         sim = self.sim
-        metas = list(sim.meta_stream)
-        dlv = sim.delivery
-        if not metas and not (dlv and dlv._last_delivered_gsn):
+        log = sim.node_log.get(node_id, [])
+        held = [(g, h) for (n, g), h in sim.node_held.items() if n == node_id]
+        if not log and not held and not sim.node_pending(node_id):
             return []
-        out = ["", "── Sequencer (neste nó) ──",
-               "metadata[gsn] = grupos que o GSN toca"]
-        if metas:
-            for m in metas[-5:]:
-                out.append(f"  {m['gsn']} → " + ", ".join(f"G{g}" for g in m["groups"]))
-            if len(metas) > 5:
-                out.append(f"  (+{len(metas) - 5} anteriores)")
-        else:
-            out.append("  (vazio)")
-        if dlv:
-            for g in member_of:
-                pend = dlv._pending.get(g, [])
-                queue = ", ".join(f"{e.gsn}{'*' if e.committed else ''}" for e in pend) or "—"
-                last = dlv._last_delivered_gsn.get(g, 0)
-                blocked = dlv.get_blocked_entries(g)
-                out.append(f"G{g}: groupGSNQueue = [{queue}]  (* = commit já decidido)")
-                out.append(f"    lastDeliveredGSN = {last}")
-                out.append("    pendingCommits = "
-                           + (", ".join(f"gsn {e.gsn} (SN {e.sn})" for e in blocked) if blocked else "—"))
+        out = ["", "── Aplicado por este nó, em ordem ──"]
+        first = max(len(log) - 12, 0)
+        if first:
+            out.append(f"  (+{first} anteriores)")
+        for i, e in enumerate(log[first:], first + 1):
+            out.append(f"  {i}. G{e['group']} SN{e['sn']}: {nome(e)}" + (" ★" if e["cross"] else ""))
+        for g, h in held:
+            for sn, lote in h["queue"]:
+                out.append(f"  ... G{g} SN{sn}: " + ", ".join(nome(e) for e in lote)
+                           + " (decidido, COMMIT atrasado)")
+        for e in sim.node_pending(node_id)[:4]:
+            out.append(f"  ... G{e['group']} SN{e['sn']}: {nome(e)} (decidido, esperando)")
+        wait = sim.node_waiting(node_id)
+        if wait:
+            out.append(f"  ⏸ {wait}")
+        inv = sim.node_inversions(node_id)
+        out.append("")
+        if not inv:
+            out.append("── Ordem igual à dos outros nós ──")
+            return out
+        out.append("── Ordem global QUEBRADA ──")
+        for other, pares in sorted(inv.items()):
+            for a, b in pares[:3]:
+                out.append(f"  aqui: {nome(a)} → {nome(b)}")
+                out.append(f"  Node {other}: {nome(b)} → {nome(a)}")
+            if len(pares) > 3:
+                out.append(f"  (+{len(pares) - 3} pares com Node {other})")
         return out
 
     def _inspect_client_lines(self, client_id):
@@ -852,9 +756,7 @@ class NetworkCanvas(QWidget):
 
     _MSG_TYPE_NAMES = {
         MsgType.CLIENT_REQUEST: "Pedido do cliente",
-        MsgType.GSN_REQUEST: "Pedido de numera\u00e7\u00e3o global",
-        MsgType.GSN_RESPONSE: "Resposta de numera\u00e7\u00e3o",
-        MsgType.META_STREAM: "Ordem global (META)",
+        MsgType.SN_POS: "Posi\u00e7\u00e3o da cross-op (SN_POS)",
         MsgType.PREPARE: "PREPARE (Fase 1a)",
         MsgType.PROMISE: "PROMISE (Fase 1b)",
         MsgType.ACCEPT: "ACCEPT (Fase 2a)",
@@ -891,7 +793,6 @@ class NetworkCanvas(QWidget):
         if not snap:
             return []
         touched = snap["touched_groups"]
-        gsn = snap["gsn"]
         return [
             "--- ClientRequest (protobuf) ---",
             f"RequestId: {{ClientId: {snap['client_id']}, ClientSn: {snap['client_sn']}}}",
@@ -900,7 +801,6 @@ class NetworkCanvas(QWidget):
             f"Signature: 0x{snap['signature']} (simulado)",
             f"GroupId:   {snap['group_id']}",
             f"TouchedGroups: {touched if touched else '[]'}",
-            f"GSN:       {gsn if gsn > 0 else '0 (nao alocado \u2014 single-group)'}",
         ]
 
     def _msg_detail_lines(self, msg):
@@ -951,16 +851,13 @@ class NetworkCanvas(QWidget):
         self._eye_rects = {}
         draw_groups(p, self.sim, self._node_pos, self._hidden_groups, self._eye_rects)
         draw_connections(p, self.sim, self._node_pos)
-        draw_meta_broadcast_lines(p, self.sim, self._node_pos)
         draw_messages(p, self.sim, self._node_pos, self._client_pos)
         msg_color = get_active_msg_color(self.sim)
         draw_nodes(p, self.sim, self._node_pos, msg_color)
-        draw_sequencer_glow(p, self.sim, self._node_pos)
         draw_thought_bubbles(p, self._thought_bubbles, self._node_pos, self._client_pos)
         draw_clients(p, self.sim, self._client_pos)
         p.restore()
 
-        # Painéis 'GSN Sequencer' e 'ADeliver (por grupo)' removidos da tela (a pedido).
         self._draw_phase_banner(p)
         p.end()
 
@@ -973,8 +870,6 @@ class NetworkCanvas(QWidget):
         Phase.ACCEPTED: ("\U0001f44d Steady State: Accepted", "Membros aprovam — quorum"),
         Phase.COMMIT: ("\U0001f389 Commit", "Consenso atingido! deliverCommit"),
         Phase.COMMIT_NOTIFY: ("\U0001f4ec Notify", "Proxy responde ao cliente"),
-        Phase.ADELIVER: ("\U0001f513 ADeliver", "Entrega atomica confirmada"),
-        Phase.GSN_ASSIGN: ("\U0001f522 GSN", "Sequenciador atribui ordem global"),
     }
 
     def _draw_phase_banner(self, p):

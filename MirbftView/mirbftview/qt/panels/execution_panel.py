@@ -11,12 +11,11 @@ from mirbftview.qt.simulation import Simulation, Phase
 from mirbftview.qt.canvas._constants import GROUP_COLORS
 
 
-# Linha do tempo única. Um PEDIDO de cliente ocupa as 3 primeiras colunas (chega ao proxy,
-# ganha GSN se for cross-group e cai nos buckets); depois disso ele só espera no bucket. Uma
+# Linha do tempo única. Um PEDIDO de cliente ocupa as 2 primeiras colunas (chega ao proxy e
+# cai nos buckets); depois disso ele só espera no bucket. Uma
 # INSTÂNCIA de Paxos de um grupo ocupa as demais: PREPARE, PROMISE, corte do batch, ACCEPT...
 _STEPS = [
     (Phase.CLIENT_SEND,   "Pedido",   C["orange"]),
-    (Phase.GSN_ASSIGN,    "GSN",      C["phase_prepare"]),
     (Phase.BUCKET_ASSIGN, "Bucket",   C["gold"]),
     (Phase.PREPARE,       "Prepare",  C["phase_prepare"]),
     (Phase.PROMISE,       "Promise",  C["phase_promise"]),
@@ -24,11 +23,10 @@ _STEPS = [
     (Phase.ACCEPT,        "Accept",   C["phase_accept"]),
     (Phase.ACCEPTED,      "Accepted", C["phase_accepted"]),
     (Phase.COMMIT,        "Commit",   C["phase_commit"]),
-    (Phase.ADELIVER,      "Deliver",  C["accent"]),
     (Phase.COMMIT_NOTIFY, "Notify",   C["green"]),
 ]
-_REQUEST_COLS = (0, 3)      # [inicio, fim) das colunas de um pedido
-_INSTANCE_COLS = (3, 11)    # [inicio, fim) das colunas de uma instância
+_REQUEST_COLS = (0, 2)      # [inicio, fim) das colunas de um pedido
+_INSTANCE_COLS = (2, 9)     # [inicio, fim) das colunas de uma instância
 
 _PHASE_ROLE = {
     Phase.PREPARE:       "send",

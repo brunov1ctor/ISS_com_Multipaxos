@@ -57,7 +57,7 @@ def parse_groups_text(text: str, num_nodes: int):
     if not groups:
         return None, "Nenhum grupo definido"
     if sorted(groups) != list(range(1, len(groups) + 1)):
-        return None, "Ids de grupo devem ser 1..N sem buracos (0 e o sequenciador)"
+        return None, "Ids de grupo devem ser 1..N sem buracos"
     return groups, ""
 
 _BUILTIN_PRESETS = {
@@ -67,7 +67,7 @@ _BUILTIN_PRESETS = {
         "num_groups": 1,
         "nodes_per_group": 3,
         "batch_size": 1,
-        "batch_timeout_s": 10,
+        "batch_timeout_s": 5,
         "num_buckets": 3,
         "segment_length": 4,
         "checkpoint_interval": 4,
@@ -81,7 +81,7 @@ _BUILTIN_PRESETS = {
         "nodes_per_group": 3,
         "groups": "1: 0, 1, 2\n2: 2, 3, 4\n3: 0, 4, 1\n4: 1, 3, 4",
         "batch_size": 4096,
-        "batch_timeout_s": 10,
+        "batch_timeout_s": 5,
         "num_buckets": 16,
         "segment_length": 16,
         "checkpoint_interval": 80,
@@ -247,16 +247,6 @@ class ConfigPanel(QWidget):
         policy_hint.setWordWrap(True)
         layout.addWidget(policy_hint)
 
-        self._total_order = _NoScrollComboBox()
-        self._total_order.addItems(["local", "global"])
-        self._total_order.setCurrentText(self.sim._st.total_order)
-        layout.addLayout(_row("TotalOrder:", self._total_order))
-        order_hint = _label("local: so cross-op recebe GSN + META (mesma ordem so dentro de "
-                            "cada grupo). global: todo pedido recebe GSN + META (uma ordem "
-                            "unica entre grupos). No deploy: --order local|global.")
-        order_hint.setWordWrap(True)
-        layout.addWidget(order_hint)
-
         self._batch_size = _NoScrollSpinBox()
         self._batch_size.setRange(1, 65536)
         self._batch_size.setValue(4096)
@@ -264,7 +254,7 @@ class ConfigPanel(QWidget):
 
         self._batch_timeout = _NoScrollSpinBox()
         self._batch_timeout.setRange(1, 600)
-        self._batch_timeout.setValue(10)
+        self._batch_timeout.setValue(5)
         self._batch_timeout.setSuffix(" s")
         layout.addLayout(_row("Batch Timeout:", self._batch_timeout))
         # Segundos SIMULADOS: o líder espera o batch encher (BatchSize) ou este tempo vencer;
@@ -427,10 +417,10 @@ class ConfigPanel(QWidget):
             self._status.setText("Minimo 2 nos por grupo para quorum")
             return
 
-        self.sim.nodes = [Node(i, f"N{i}", [0]) for i in range(num_nodes)]
+        self.sim.nodes = [Node(i, f"N{i}", []) for i in range(num_nodes)]
         self.sim.clients = [Client(i, f"Client {i}") for i in range(num_clients)]
 
-        self.sim.groups = [Group(0, "Sequenciador (G0)", list(range(num_nodes)))]
+        self.sim.groups = [Group(0, "(sem uso)", [])]   # mantém groups[gid] indexado pelo id
         for g in range(1, num_groups + 1):
             if custom is not None:
                 members = list(custom[g])
@@ -457,7 +447,6 @@ class ConfigPanel(QWidget):
 
         self.sim.apply_config(
             leader_policy=self._leader_policy.currentText(),
-            total_order=self._total_order.currentText(),
             cross_op_group_weights=weights_spec,
             num_buckets=self._num_buckets.value(),
             segment_length=self._segment_length.value(),
@@ -488,7 +477,6 @@ class ConfigPanel(QWidget):
             "nodes_per_group": self._nodes_per_group.value(),
             "groups": self._groups_text.toPlainText(),
             "leader_policy": self._leader_policy.currentText(),
-            "total_order": self._total_order.currentText(),
             "batch_size": self._batch_size.value(),
             "batch_timeout_s": self._batch_timeout.value(),
             "num_buckets": self._num_buckets.value(),
@@ -506,9 +494,8 @@ class ConfigPanel(QWidget):
         self._nodes_per_group.setValue(cfg.get("nodes_per_group", 3))
         self._groups_text.setPlainText(cfg.get("groups", ""))
         self._leader_policy.setCurrentText(cfg.get("leader_policy", "Single"))
-        self._total_order.setCurrentText(cfg.get("total_order", "local"))
         self._batch_size.setValue(cfg.get("batch_size", 4096))
-        self._batch_timeout.setValue(cfg.get("batch_timeout_s", 10))
+        self._batch_timeout.setValue(cfg.get("batch_timeout_s", 5))
         self._num_buckets.setValue(cfg.get("num_buckets", 16))
         self._segment_length.setValue(cfg.get("segment_length", 16))
         self._checkpoint_interval.setValue(cfg.get("checkpoint_interval", 80))
@@ -629,7 +616,7 @@ class ConfigPanel(QWidget):
         card.mousePressEvent = _on_card_click
 
         # Details row
-        details = f"{cfg.get('num_nodes','?')} nos | {cfg.get('num_groups','?')} grupos | ordem {cfg.get('total_order','local')} | batch {cfg.get('batch_size','?')}"
+        details = f"{cfg.get('num_nodes','?')} nos | {cfg.get('num_groups','?')} grupos | batch {cfg.get('batch_size','?')}"
         det_lbl = QLabel(details)
         det_lbl.setStyleSheet(f"color: {C['text3']}; font-size: 7pt; border: none; background: transparent;")
         det_lbl.setWordWrap(True)

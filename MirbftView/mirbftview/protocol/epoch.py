@@ -19,10 +19,9 @@ e orderer/multipaxosinstance.go), não no ISS clássico (mirmanager.go):
     `firstSN + idx` (bootstrap: firstSN=0) e avança de `numGroups` em
     `numGroups` (multipaxosorderer.go, runSegment: `currentSN += numGroups`),
     onde `idx` é a posição 0-based de `gid` entre os grupos de DADOS e
-    numGroups = nº de grupos de dados (GetDataGroupIndex; o grupo 0/Sequencer
-    nunca comita, então não entra nesse stride -- do contrário aquele SN
-    ficaria vazio pra sempre e travaria o checkpoint). Os SNs dos grupos
-    ficam assim intercalados no log global, sem buracos.
+    numGroups = nº de grupos de dados (GetDataGroupIndex; o grupo 0 não entra
+    nesse stride). Os SNs dos grupos ficam assim intercalados no log, sem
+    buracos, e cada nó os aplica em ordem (engine/node_log.py).
   - Atribuição de BUCKET é uma conta separada e continua contando o grupo 0
     (initGroupBuckets em multipaxosinstance.go: `numGroups =
     len(GetDefinedGroups())`, sem filtrar); por isso usamos `bucket_stride`
@@ -100,8 +99,7 @@ class EpochManager:
     def buckets_of_group(self, group_id: int) -> list[int]:
         """Buckets que pertencem a um grupo: g, g+numGroups, g+2*numGroups, ...
         (initGroupBuckets em multipaxosinstance.go). numGroups (=bucket_stride)
-        conta o grupo 0, cujos buckets (0, numGroups, ...) ficam com mensagens
-        de sistema -- essa conta NÃO muda com o fix do buraco de SN."""
+        conta o grupo 0, cujos buckets (0, numGroups, ...) ficam sem uso."""
         return list(range(group_id, self.num_buckets, self.bucket_stride))
 
     def bucket_owner(self, bucket_id: int) -> int:

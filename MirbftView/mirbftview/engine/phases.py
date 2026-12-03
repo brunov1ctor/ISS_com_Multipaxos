@@ -8,7 +8,7 @@ from mirbftview.protocol.types import (
     Phase, MsgType, Message, RequestInfo,
 )
 from mirbftview.protocol.batch import PendingRequest
-from mirbftview.protocol.delivery import DeliveryEntry
+from mirbftview.engine import node_log
 from mirbftview.engine.state import SimState
 
 
@@ -71,7 +71,7 @@ def _take_singles(st, bucket, n):
     taken = []
     i = 0
     while i < len(bucket) and len(taken) < n:
-        if st.bucket_meta.get(bucket[i], {}).get("gsn", 0) > 0:
+        if st.bucket_meta.get(bucket[i], {}).get("cross"):
             i += 1
             continue
         taken.append(bucket.pop(i))
@@ -81,7 +81,7 @@ def _take_singles(st, bucket, n):
 def _cut_items(st, leader, gid, skip_cross=False):
     """CutBatch (bucketgroup.go) sobre os buckets DO LÍDER, sem timeout: corta o que houver.
 
-    1) cross-ops de TODOS os buckets do grupo, por GSN, vêm primeiro; se há alguma, o
+    1) cross-ops de TODOS os buckets do grupo, por ordem de bucket, vêm primeiro; se há alguma, o
        batch é completado com single-group que já estão nos buckets (sem esperar);
     2) sem cross-op: initCut = tamanho/nº de buckets (ou total/nº de buckets se há menos
        pedidos que o tamanho) de cada bucket, e depois completa em ordem de bucket.
@@ -91,10 +91,9 @@ def _cut_items(st, leader, gid, skip_cross=False):
     size = max(int(st.batch_size), 1)
     meta = st.bucket_meta
     batch = []
-    cross = [] if skip_cross else sorted(
-        (meta.get(l, {}).get("gsn", 0), b, l)
-        for b in bids for l in lists[b] if meta.get(l, {}).get("gsn", 0) > 0)
-    for _gsn, b, l in cross:
+    cross = [] if skip_cross else [
+        (b, l) for b in bids for l in lists[b] if meta.get(l, {}).get("cross")]
+    for b, l in cross:
         if len(batch) >= size:
             break
         lists[b].remove(l)
@@ -160,7 +159,7 @@ def _queued(st, leader, bids):
     singles = cross = 0
     for b in bids:
         for l in lists[b]:
-            if st.bucket_meta.get(l, {}).get("gsn", 0) > 0:
+            if st.bucket_meta.get(l, {}).get("cross"):
                 cross += 1
             else:
                 singles += 1
@@ -202,12 +201,19 @@ def try_cut(st, inst):
             reason = f"timeout de {st.batch_timeout_ticks / TICKS_PER_SEC:.0f}s: corta o que houver"
         else:
             inst._wait_elapsed = 0.0   # timeout sem nada nos buckets: volta a esperar
+    # Ordem global: grupo ocioso cujo SN segura a entrega de um nó corta lote vazio já.
+    nop = False
+    if not reason and not singles and not cross:
+        quem = node_log.waiting_on(st, gid, inst.sn)
+        if quem is not None:
+            reason = f"lote vazio: Node {quem} espera o SN {inst.sn} de G{gid}"
+            nop = True
     if not reason:
         st.messages = []   # waitForRequests: a instância só espera (contador no painel de SNs)
         return False
 
-    items = _cut_items(st, inst.leader, gid, skip_cross=skip_cross)
-    if not items:
+    items = [] if nop else _cut_items(st, inst.leader, gid, skip_cross=skip_cross)
+    if not items and not nop:
         st.messages = []
         return False
     inst._cut_reason = reason
@@ -225,23 +231,22 @@ def try_cut(st, inst):
         st.bucket_born.pop((inst.leader, b, l), None)
     inst.members = members
     inst.batch_requests = len(members)
-    crosses = sorted((m for m in members if m.get("gsn", 0) > 0), key=lambda m: m.get("gsn", 0))
+    crosses = [m for m in members if m.get("cross")]
     inst.is_cross_group = bool(crosses)
-    inst.gsn = crosses[0]["gsn"] if crosses else 0
     inst.touched_groups = list(crosses[0].get("touched", [gid])) if crosses else [gid]
     inst.batch_digest = hashlib.sha256(
         (f"{inst.sn}:{gid}:" + ",".join(l for _, l in items)).encode()).hexdigest()[:12]
 
     for b in sorted({b for b, _ in items}):
         st.visual_events.append({"type": "batch_cut", "bucket": b, "node": inst.leader, "ttl": 20})
-    anchor = items[0][0]
     n_cross = len(crosses)
-    st.bucket_bubbles[anchor] = {
-        "text": (f"CutBatch()\n{len(items)} pedido(s)"
-                 + (f" ({n_cross} cross)" if n_cross else "")
-                 + f"\ndigest={inst.batch_digest[:6]}"
-                 + f"\n{reason}"),
-        "color": "green", "ttl": bubble_ttl(st, 1.5), "node": inst.leader}
+    if items:
+        st.bucket_bubbles[items[0][0]] = {
+            "text": (f"CutBatch()\n{len(items)} pedido(s)"
+                     + (f" ({n_cross} cross)" if n_cross else "")
+                     + f"\ndigest={inst.batch_digest[:6]}"
+                     + f"\n{reason}"),
+            "color": "green", "ttl": bubble_ttl(st, 1.5), "node": inst.leader}
 
     st.phase = Phase.BATCH_CUT
     st.log_event(Phase.BATCH_CUT, "CutBatch",
@@ -255,7 +260,7 @@ def try_cut(st, inst):
         f"✂️ CutBatch — o líder junta os pedidos\n\n"
         f"Node {inst.leader} (líder de G{gid}, SN={inst.sn}) cortou\n"
         f"{len(items)} pedido(s) dos buckets {bids} do grupo:\n"
-        + ("• cross-ops primeiro, ordenadas por GSN\n" if n_cross else "")
+        + ("• cross-ops primeiro\n" if n_cross else "")
         + "• depois os single-group, em ordem de bucket\n\n"
         f"Os pedidos saíram dos buckets do líder agora; nos\n"
         f"seguidores a cópia só sai quando o COMMIT chegar.\n\n"
@@ -284,7 +289,6 @@ def resurrect_batch(st, inst, why):
     inst.members = []
     inst.batch_requests = 0
     inst.is_cross_group = False
-    inst.gsn = 0
     st.log_event(Phase.ACCEPT, "Batch RESURRECT",
                  f"G{inst.group_id} SN={inst.sn}: {why}\n"
                  f"{n} pedido(s) voltam ao inicio dos buckets do lider\n"
@@ -311,13 +315,6 @@ def phase_client_send(st: SimState):
         touched = [1, 2]
     else:
         touched = [random.choice([g.id for g in st.groups if g.id != 0])]
-    # GSN: cross-op sempre; single-group só em TotalOrder=global (PreprocessRequest no Go).
-    if is_cross or st.total_order == "global":
-        from mirbftview.engine.sequencer import next_gsn
-        gsn = next_gsn(st)
-    else:
-        gsn = 0
-
     # Grupo primario (onde a request sera proposta via Paxos)
     group_id = touched[0]
     group = st.groups[group_id] if group_id < len(st.groups) else st.groups[1]
@@ -341,7 +338,6 @@ def phase_client_send(st: SimState):
         payload_hash=payload_hash,
         bucket_id=bucket_id,
         group_id=group_id,
-        gsn=gsn,
         sn=0,  # será atribuído quando o batch for proposto (phase_batch_cut)
         leader=leader,
         ballot=0,
@@ -360,8 +356,7 @@ def phase_client_send(st: SimState):
                  f"Payload: \"{payload}\" | Hash: {payload_hash[:8]}\n"
                  f"Grupo: G{group_id} membros={group.members}\n"
                  f"Lider do grupo: Node {leader}\n"
-                 f"Cross-group: {'Sim' if is_cross else 'Nao'} | "
-                 f"GSN: {gsn if gsn else '-'} (TotalOrder={st.total_order})",
+                 f"Cross-group: {'Sim' if is_cross else 'Nao'}",
                  "orange")
 
     st.info_text = (
@@ -397,7 +392,7 @@ def phase_bucket_assign(st: SimState):
     bucket_of = {gid: st.epoch_mgr.get_request_bucket(req.client_id, req.client_sn, gid)
                  for gid in dest_groups}
     meta = {"color": req.color, "client_id": req.client_id, "client_sn": req.client_sn,
-            "proxy": src, "gsn": req.gsn, "cross": bool(req.is_cross_group and req.gsn > 0),
+            "proxy": src, "cross": len(req.touched_groups) > 1,
             "touched": list(req.touched_groups), "payload": req.payload}
 
     group = st.groups[req.group_id]
@@ -451,92 +446,6 @@ def phase_bucket_assign(st: SimState):
             label=f"AddDirectToBucket B{bucket_of[req.group_id]}",
             detail="local insert",
         )]
-
-
-def phase_gsn_assign(st: SimState):
-    """Sequenciador atribui GSN: cross-ops sempre; todo pedido em TotalOrder=global."""
-    req = st.current_request
-    from mirbftview.engine.sequencer import ensure_seq
-    ensure_seq(st)
-    seq_leader = st.seq_leader
-
-    # Registra META stream publication
-    st.meta_stream.append({
-        "gsn": req.gsn,
-        "groups": list(req.touched_groups),
-        "published_by": seq_leader,
-    })
-    if len(st.meta_stream) > 20:
-        st.meta_stream = st.meta_stream[-20:]
-
-    # Anuncia a existencia do GSN a cada grupo tocado JA AQUI, antes do
-    # commit em si — espelha RegisterMetadata/groupGSNQueue reais, que
-    # populam a fila de um grupo assim que o META chega, independente de
-    # quando aquele grupo especifico termina seu proprio consenso. E isso
-    # que faz o ADeliver poder de fato bloquear em ordem, sem depender de
-    # que os GSNs sejam inteiros consecutivos por grupo.
-    # Cenário "ADeliver bloqueado": o META deste GSN chega ATRASADO a um dos grupos tocados. O
-    # grupo decide a cópia dele normalmente, mas o ADeliver bloqueia ("missing META") até o META
-    # chegar. É um bloqueio real do Go e se resolve sozinho (RegisterMetadata -> drainBuffer).
-    late_group = None
-    if st.scenarios.get('adeliver_block', False) and len(req.touched_groups) > 1:
-        late_group = req.touched_groups[-1]
-        others = {n for g in req.touched_groups if g != late_group for n in st.groups[g].members}
-        exclusive = [n for n in st.groups[late_group].members if n not in others]
-        late_nodes = exclusive or list(st.groups[late_group].members)
-        st.delivery.hold_meta(req.gsn, late_group)
-        st.meta_late.append({"gsn": req.gsn, "group": late_group, "nodes": late_nodes,
-                             "state": "held", "wait": 0, "age": 0})
-    if len(req.touched_groups) > 1:  # fila do ADeliver por grupo: só multi-grupo (como no Go)
-        for gid in req.touched_groups:
-            if gid != late_group:
-                st.delivery.register_touch(req.gsn, gid)
-    # META chega a todos os nós: alimenta a entrega global por nó (GlobalDeliverer)
-    _gdeliver(st, lambda gd: gd.on_meta(req.gsn, req.touched_groups))
-
-    st.phase = Phase.GSN_ASSIGN
-    st.log_event(Phase.GSN_ASSIGN, "GSN Atribuido",
-                 f"GSN={req.gsn} | Sequenciador: Node {seq_leader}\n"
-                 f"Grupos tocados: {req.touched_groups}\n"
-                 f"META_STREAM broadcast -> garante ordem global",
-                 "purple")
-
-    st.info_text = (
-        f"🔢 Numeração global para pedidos multi-grupo\n\n"
-        f"Este pedido afeta mais de um grupo!\n"
-        f"Para evitar conflitos, um coordenador (Node {seq_leader})\n"
-        f"atribui um número de ordem GLOBAL: GSN={req.gsn}\n\n"
-        f"É como numerar senhas num hospital que tem\n"
-        f"vários guichês — garante que todos atendam\n"
-        f"na mesma ordem.\n\n"
-        f"Grupos envolvidos: {req.touched_groups}"
-    )
-
-    # Votos da eleição / reserva de bloco ocorridos ao numerar este pedido saem ANTES do META,
-    # em ondas: cada onda só começa quando a anterior chega (Message.then).
-    waves = [w for w in st.seq_visual if w]
-    st.seq_visual = []
-    st.messages = []
-    held_nodes = set(st.meta_late[-1]["nodes"]) if late_group is not None else set()
-    for nid in st.groups[0].members:
-        if nid != seq_leader and nid not in held_nodes and nid not in st.seq_down:
-            st.messages.append(Message(
-                MsgType.META_STREAM, seq_leader, nid,
-                label=f"META gsn={req.gsn}",
-                detail=f"groups={req.touched_groups}",
-            ))
-    if waves:
-        meta_wave = st.messages
-        chain = waves + ([meta_wave] if meta_wave else [])
-        for cur, nxt in zip(chain, chain[1:]):
-            cur[0].then = nxt
-        st.messages = chain[0]
-    if late_group is not None:
-        st.log_event(Phase.GSN_ASSIGN, "Cenario: META atrasado",
-                     f"O META do GSN={req.gsn} ainda nao chegou ao G{late_group}\n"
-                     f"(nos {sorted(held_nodes)}). Esse grupo vai decidir a copia dele,\n"
-                     f"mas o ADeliver vai bloquear ate o META chegar.",
-                     "orange")
 
 
 def phase_prepare(st: SimState):
@@ -696,7 +605,7 @@ def phase_commit(st: SimState):
         f"• Seguidores tiram o batch do bucket (RemoveCommittedFromBuckets);\n"
         f"  no líder os pedidos já saíram no corte\n"
         f"• Anuncia ao announcer (log.Entry)\n"
-        f"• Se cross-op: verifica ADeliver (GSN order)\n\n"
+        f"• Cada nó aplica na ordem de SN dos seus grupos\n\n"
         f"Total de decisões: {st.committed}\n\n"
         f"─── Detalhes (MPxCommit) ───\n"
         f"Digest={req.batch_digest[:8]} | GroupId={req.group_id}\n"
@@ -713,7 +622,7 @@ def phase_commit(st: SimState):
         batch_digest=req.batch_digest,
         # deliverCommit em cada membro: sai do bucket local dele quando o COMMIT chega
         on_arrive=(lambda st_, n=nid, its=items: bucket_remove(st_, n, its)),
-    ) for nid in group.members]
+    ) for nid in node_log.commit_targets(st, req, group.members)]
 
 
 def _apply_committed_payload(st: SimState, group_id: int, payload: str):
@@ -761,32 +670,13 @@ def _apply_committed_payload(st: SimState, group_id: int, payload: str):
     return None
 
 
-def _gdeliver(st: SimState, fn, only=None):
-    """Aplica fn ao GlobalDeliverer de cada nó (ou só dos nós em `only`) e registra as
-    entregas no log de eventos -- equivalente às linhas [GDELIVER] do peer.log real."""
-    from mirbftview.protocol.delivery import GlobalDeliverer
-    if not hasattr(st, "global_deliver"):
-        st.global_deliver = {}
-    for node in st.nodes:
-        if only is not None and node.id not in only:
-            continue
-        if node.id in st.down_nodes:
-            continue
-        gd = st.global_deliver.get(node.id)
-        if gd is None:
-            gd = st.global_deliver[node.id] = GlobalDeliverer([g for g in node.groups if g != 0])
-        for d in fn(gd):
-            st.log_event(Phase.ADELIVER, "GDELIVER",
-                         f"node={node.id} gsn={d['gsn']} groups={d['groups']} {d['label']}",
-                         "accent")
-
-
 def phase_commit_notify(st: SimState):
     """COMMIT_NOTIFY — o líder avisa o proxy de cada pedido do batch; o proxy responde ao
     cliente na PRIMEIRA confirmação (LoadAndDelete em proxyPending)."""
     req = st.current_request
     leader = req.leader
     members = list(req.members)
+    node_log.apply(st, req)
     if members:
         st.committed += 1
         st.group_commit_count[req.group_id] = st.group_commit_count.get(req.group_id, 0) + 1
@@ -798,12 +688,6 @@ def phase_commit_notify(st: SimState):
                 # embaixo, quando a mensagem de resposta é criada. Só importa de verdade pro
                 # APIDELETE (ver _apply_committed_payload).
                 m["_api_result"] = _apply_committed_payload(st, req.group_id, payload)
-
-    # Entrega global por nó: cada membro do grupo recebe os pedidos com GSN deste batch.
-    gmembers = set(st.groups[req.group_id].members)
-    for m in members:
-        if m.get("gsn", 0) > 0:
-            _gdeliver(st, lambda gd, m=m: gd.on_commit(m["gsn"], m), only=gmembers)
 
     answered = []      # pedidos que ESTA instância respondeu
     for m in members:
@@ -819,12 +703,11 @@ def phase_commit_notify(st: SimState):
         "checkpoint_idx": st.checkpoints_done,
         "hash": req.batch_digest[:6],
         "is_cross": req.is_cross_group,
-        "gsn": req.gsn,
         "group": req.group_id,
         "color": (members[0].get("color") if members else req.color) or req.color,
         "n": len(members),
-        "items": [{"label": m["label"], "cross": bool(m.get("cross")), "gsn": m.get("gsn", 0),
-                   "color": m.get("color", "")} for m in members],
+        "items": [{"label": m["label"], "cross": bool(m.get("cross")),
+                   "color": m.get("color", ""), "payload": m.get("payload") or ""} for m in members],
     })
     if len(st.commit_history) > 400:
         st.commit_history = st.commit_history[-400:]
@@ -878,67 +761,6 @@ def phase_commit_notify(st: SimState):
                 sn=req.sn, batch_digest=req.batch_digest,
                 then=(responses or None),
             ))
-
-
-def phase_adeliver(st: SimState):
-    """ADeliver — para cada cross-op do batch (em ordem de GSN) o grupo só entrega depois de
-    entregar todo GSN anterior que também o toca; se alguma bloqueia, o batch INTEIRO fica
-    em BufferCommit (inclusive os single-group que estão nele)."""
-    req = st.current_request
-    # Só multi-grupo (como no Go): a ordem global de pedidos de um grupo só fica no GlobalDeliverer.
-    crosses = sorted((m for m in req.members if m.get("cross")), key=lambda m: m.get("gsn", 0))
-    if crosses:
-        entries = [DeliveryEntry(sn=req.sn, gsn=m["gsn"], group_id=req.group_id,
-                                 batch_digest=req.batch_digest) for m in crosses]
-    elif req.members:
-        entries = [DeliveryEntry(sn=req.sn, gsn=0, group_id=req.group_id,
-                                 batch_digest=req.batch_digest)]
-    else:
-        entries = []
-    # Guardado no item: se ficar bloqueado agora, tick.py checa depois (quando outro commit
-    # do grupo rodar _try_deliver de novo) se todas as entradas foram liberadas — espelha o
-    # BufferCommit/drainBuffer real.
-    req._delivery_entries = entries
-    for entry in entries:
-        st.delivery.register_commit(entry)
-    next_expected = st.delivery.get_next_expected_gsn(req.group_id)
-    blocked = st.delivery.get_blocked_entries(req.group_id)
-    is_blocked = any(e.gsn > 0 and not e.delivered for e in entries)
-
-    st.phase = Phase.ADELIVER
-    if is_blocked:
-        st.log_event(Phase.ADELIVER, "ADeliver BLOQUEADO",
-                     f"G{req.group_id} SN={req.sn}: GSN {[e.gsn for e in entries]} no batch\n"
-                     f"Esperando GSN={next_expected} ser entregue primeiro\n"
-                     f"Bloqueados: {[e.gsn for e in blocked]}",
-                     "red")
-        st.info_text = (
-            f"🔒 Entrega BLOQUEADA — esperando a vez\n\n"
-            f"Este batch tem uma cross-op (GSN {[e.gsn for e in entries if e.gsn]}) que não\n"
-            f"pode ser entregue ainda: o GSN {next_expected} anterior ainda\n"
-            f"não foi processado neste grupo.\n\n"
-            f"O batch INTEIRO espera (BufferCommit), inclusive os\n"
-            f"pedidos single-group que estão nele."
-        )
-    else:
-        st.log_event(Phase.ADELIVER, "ADeliver OK",
-                     f"G{req.group_id} SN={req.sn}: "
-                     + (f"GSN {[e.gsn for e in entries if e.gsn]} entregue(s)" if crosses
-                        else "single-group -> entrega imediata")
-                     + f"\nProximo GSN esperado: {next_expected}",
-                     "green")
-        st.info_text = (
-            f"🔓 Entrega confirmada!\n\n"
-            f"{'Cross-op(s) entregue(s) na ordem global correta.' if crosses else 'Pedidos simples (1 grupo) → entregues imediatamente.'}\n\n"
-            f"O sistema garante que pedidos que afetam múltiplos\n"
-            f"grupos sejam entregues na mesma ordem em todos os grupos."
-        )
-
-    st.messages = [Message(
-        MsgType.COMMIT, req.leader, req.leader,
-        label="ADeliver" + (" ✓" if not is_blocked else " 🔒"),
-        detail=f"gsn={req.gsn}",
-    )]
 
 
 def phase_checkpoint(st: SimState):

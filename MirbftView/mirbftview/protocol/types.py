@@ -12,14 +12,12 @@ class Phase(Enum):
     CLIENT_SEND = auto()
     BUCKET_ASSIGN = auto()
     BATCH_CUT = auto()
-    GSN_ASSIGN = auto()
     PREPARE = auto()
     PROMISE = auto()
     ACCEPT = auto()
     ACCEPTED = auto()
     COMMIT = auto()
     COMMIT_NOTIFY = auto()
-    ADELIVER = auto()
     CHECKPOINT = auto()
     VIEW_CHANGE = auto()
     RETRANSMIT = auto()         # NOVO: retransmissão após timeout
@@ -31,9 +29,7 @@ class Phase(Enum):
 
 class MsgType(Enum):
     CLIENT_REQUEST = auto()
-    GSN_REQUEST = auto()
-    GSN_RESPONSE = auto()
-    META_STREAM = auto()
+    SN_POS = auto()             # posição de uma cross-op num grupo (sndeliver.go)
     PREPARE = auto()
     PROMISE = auto()
     ACCEPT = auto()
@@ -117,7 +113,6 @@ class RequestInfo:
     payload_hash: str = ""
     bucket_id: int = -1
     group_id: int = 0
-    gsn: int = 0
     sn: int = 0
     leader: int = -1
     ballot: int = 0
@@ -133,20 +128,20 @@ class RequestInfo:
     color: str = ""              # cor unica desta request (para barra de progresso)
     _retransmit_done: bool = False  # controle de retransmissão (pipeline)
     _failure_done: bool = False     # controle de falha simulada (pipeline)
-    # "request": pedido de cliente (CLIENT_SEND -> GSN -> BUCKET_ASSIGN; depois espera nos
+    # "request": pedido de cliente (CLIENT_SEND -> BUCKET_ASSIGN; depois espera nos
     #            buckets até algum líder cortá-lo num batch).
     # "instance": UMA instância de Paxos de um grupo (um SN): PREPARE -> PROMISE -> corte do
     #            batch -> ACCEPT -> ... -> NOTIFY. Cada grupo roda uma instância por vez.
     kind: str = "request"
     # Só em instâncias: os pedidos que entraram no batch (dicts com client_id, client_sn,
-    # proxy, color, gsn, cross, label, payload).
+    # proxy, color, cross, label, payload).
     members: list = field(default_factory=list)
 
 
 def key_to_group(key: str, num_data_groups: int) -> int:
     """Mesmo algoritmo de keyToGroup em request.go:357-371:
     1 + (CRC32(key) % numDataGroups) — grupos numerados 1..numDataGroups,
-    excluindo o grupo 0 (sequenciador). zlib.crc32 usa o mesmo polinômio
+    excluindo o grupo 0. zlib.crc32 usa o mesmo polinômio
     IEEE 802.3 que crc32.ChecksumIEEE do Go, então o resultado é idêntico
     byte a byte para a mesma chave."""
     import zlib
@@ -209,7 +204,6 @@ def snapshot_client_request(req: "RequestInfo") -> dict:
         "signature": sig,
         "group_id": req.group_id,
         "touched_groups": list(req.touched_groups),
-        "gsn": req.gsn,
     }
 
 

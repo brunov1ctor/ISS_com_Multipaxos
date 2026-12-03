@@ -2,10 +2,10 @@
 
 Duas espécies de item circulam em `st.active_requests`:
 
-  * PEDIDO (kind="request"): CLIENT_SEND -> [GSN_ASSIGN] -> BUCKET_ASSIGN. Depois disso
+  * PEDIDO (kind="request"): CLIENT_SEND -> BUCKET_ASSIGN. Depois disso
     ele só ESPERA nos buckets dos membros do grupo (não é mais um item do pipeline).
   * INSTÂNCIA (kind="instance"): uma por grupo de dados, UMA POR VEZ (runSegment):
-    PREPARE -> PROMISE -> corte do batch -> ACCEPT -> ACCEPTED -> COMMIT -> ADELIVER ->
+    PREPARE -> PROMISE -> corte do batch -> ACCEPT -> ACCEPTED -> COMMIT ->
     COMMIT_NOTIFY -> DONE. Ao terminar, nasce a instância seguinte (SN + nGrupos) e ela
     refaz PREPARE/PROMISE (SetMembers cria e o líder envia o PREPARE em toda instância).
 
@@ -26,17 +26,14 @@ from mirbftview.protocol.types import (
     parse_cross_op_group_weights, pick_cross_op_group_count,
 )
 from mirbftview.engine.state import SimState
-from mirbftview.engine import phases
+from mirbftview.engine import node_log, phases
 
 
 # Pedido de cliente: só percorre o caminho até os buckets.
 REQUEST_SEQUENCE = [Phase.CLIENT_SEND, Phase.BUCKET_ASSIGN, Phase.DONE]
-# Cross-group: o proxy pede o GSN e publica o META ANTES de repassar as cópias aos grupos.
-REQUEST_CROSS_SEQUENCE = [Phase.CLIENT_SEND, Phase.GSN_ASSIGN, Phase.BUCKET_ASSIGN, Phase.DONE]
 
-# Instância de Paxos de um grupo. Ordem real (multipaxosinstance.go): deliverCommit checa
-# ADeliver ANTES de chamar announce() — e é announce() que dispara o COMMIT_NOTIFY. Se
-# bloqueado, o batch inteiro fica em BufferCommit até o drainBuffer liberar.
+# Instância de Paxos de um grupo (multipaxosinstance.go): a decisão entra no log e cada nó
+# aplica na ordem de SN dos seus grupos (engine/node_log.py).
 INSTANCE_SEQUENCE = [
     Phase.PREPARE,
     Phase.PROMISE,
@@ -44,7 +41,6 @@ INSTANCE_SEQUENCE = [
     Phase.ACCEPT,
     Phase.ACCEPTED,
     Phase.COMMIT,
-    Phase.ADELIVER,
     Phase.COMMIT_NOTIFY,
     Phase.DONE,
 ]
@@ -155,7 +151,7 @@ def tick(st: SimState):
             new_messages.extend(st.extra_messages)
             st.extra_messages = []
 
-    _late_meta_step(st, new_messages)
+    new_messages.extend(node_log.step(st))
     _spawn_requests(st, new_messages)
     st.messages = new_messages
     _update_global_phase(st)
@@ -184,56 +180,6 @@ def _advance_batch_timers(st: SimState):
             continue
         inst._wait_elapsed += dt * st.speed * phases.TICKS_PER_SEC
         inst._wait_size = st.batch_size
-
-
-def _late_meta_step(st: SimState, new_messages: list):
-    """Cenário 'ADeliver bloqueado': quando o grupo atrasado já está com o commit retido (falta o
-    META), espera algumas rodadas para o bloqueio ficar visível e então envia o META aos nós
-    dele. Quando a mensagem chega, o RegisterMetadata registra o GSN e o drainBuffer libera."""
-    from mirbftview.engine.sequencer import ensure_seq
-    ensure_seq(st)
-    seq_leader = st.seq_leader
-    for item in list(st.meta_late):
-        if item["state"] != "held":
-            continue
-        item["age"] += 1
-        g, gsn = item["group"], item["gsn"]
-        blocked = any(any(e.gsn == gsn for e in (getattr(r, '_delivery_entries', None) or []))
-                      for r in st.blocked_requests.get(g, []))
-        if blocked:
-            item["wait"] += 1
-        if item["wait"] < 4 and item["age"] < 80:
-            continue
-        item["state"] = "sent"
-        for nid in item["nodes"]:
-            new_messages.append(Message(
-                MsgType.META_STREAM, seq_leader, nid,
-                label=f"META gsn={gsn} (chegou)",
-                detail=f"atrasado para G{g}",
-                color="#FFB020",
-                on_arrive=(lambda st_, it=item: _late_meta_arrived(st_, it)),
-            ))
-
-
-def _late_meta_arrived(st: SimState, item: dict):
-    if item.get("state") == "done":
-        return
-    item["state"] = "done"
-    g, gsn = item["group"], item["gsn"]
-    st.delivery.meta_arrived(gsn, g)
-    if item in st.meta_late:
-        st.meta_late.remove(item)
-    st.log_event(Phase.ADELIVER, "META chegou: drainBuffer",
-                 f"G{g}: RegisterMetadata(gsn={gsn}) -> drainBuffer libera o commit retido\n"
-                 f"O batch e anunciado, o proxy e avisado e o grupo abre a proxima SN",
-                 "green")
-    st.info_text = (
-        f"\U0001f513 META chegou ao G{g}\n\n"
-        f"O ADeliver estava bloqueado: o G{g} ja tinha decidido a SN,\n"
-        f"mas nao conhecia o GSN {gsn}. Com o META registrado, o\n"
-        f"drainBuffer entrega o commit guardado e o grupo segue."
-    )
-    _release_unblocked(st, g)
 
 
 def _tag_messages(st: SimState, req: RequestInfo):
@@ -302,9 +248,9 @@ def _spawn_requests(st: SimState, new_messages: list):
         return
     pending = len(st.pending_info)
     in_flight = any(r.kind == "request" for r in st.active_requests)
-    if st.scenarios.get('single_request', False) or st.scenarios.get('adeliver_block', False):
-        # Didático: um pedido por vez, só quando o anterior foi respondido (e sem META atrasado pendente)
-        n = 1 if (pending == 0 and not in_flight and not st.meta_late) else 0
+    if st.scenarios.get('single_request', False):
+        # Didático: um pedido por vez, só quando o anterior foi respondido
+        n = 1 if (pending == 0 and not in_flight) else 0
     else:
         if st.round_count % max(st.arrival_every, 1) != 0 or pending >= st.max_pending:
             return
@@ -330,8 +276,8 @@ def _advance_request(st: SimState, req: RequestInfo):
 
 
 def _advance_pedido(st: SimState, req: RequestInfo):
-    """Pedido de cliente: CLIENT_SEND -> [GSN_ASSIGN] -> BUCKET_ASSIGN -> (sai do pipeline)."""
-    seq = REQUEST_CROSS_SEQUENCE if req.gsn > 0 else REQUEST_SEQUENCE  # tem GSN -> passa pelo sequenciador
+    """Pedido de cliente: CLIENT_SEND -> BUCKET_ASSIGN -> (sai do pipeline)."""
+    seq = REQUEST_SEQUENCE
     try:
         idx = seq.index(req.phase)
     except ValueError:
@@ -433,29 +379,6 @@ def _advance_instance(st: SimState, req: RequestInfo):
             _trigger_node_failure(st, req)
             return
 
-    # Cenário: adeliver_block — agora é o META atrasado (ver phase_gsn_assign e _late_meta_step);
-    # o bloqueio artificial antigo foi desligado.
-    if False and next_phase == Phase.ADELIVER and st.scenarios.get('adeliver_block', False):
-        if req.is_cross_group and not getattr(req, '_adeliver_blocked_done', False):
-            req._adeliver_blocked_done = True
-            st.phase = Phase.ADELIVER
-            st.log_event(Phase.ADELIVER, "ADeliver BLOQUEADO (cenario)",
-                         f"GSN={req.gsn} bloqueado artificialmente\n"
-                         f"Simulando espera por GSN anterior",
-                         "red")
-            st.info_text = (
-                f"ADeliver BLOQUEADO (cenario ativo)\n\n"
-                f"GSN={req.gsn} precisa esperar GSN anterior.\n"
-                f"Na proxima tentativa sera liberado."
-            )
-            st.messages = [Message(
-                MsgType.COMMIT, req.leader, req.leader,
-                label=f"ADeliver BLOQ gsn={req.gsn}",
-                detail="waiting previous GSN",
-            )]
-            req.phase = Phase.ADELIVER
-            return
-
     # Checkpoint antes de DONE
     if next_phase == Phase.DONE:
         if _needs_checkpoint(st):
@@ -463,32 +386,15 @@ def _advance_instance(st: SimState, req: RequestInfo):
             req.phase = Phase.CHECKPOINT
             return
 
-    # ADeliver bloqueou de verdade (BufferCommit real, multipaxosinstance.go:432-436): a
-    # instância sai do pipeline ativo e só volta quando outro commit do grupo liberar o GSN
-    # anterior — não avança para COMMIT_NOTIFY (announce()) enquanto isso não acontece.
-    if current == Phase.ADELIVER and next_phase == Phase.COMMIT_NOTIFY:
-        entries = getattr(req, '_delivery_entries', None)
-        if entries and not all(e.delivered for e in entries):
-            st.active_requests.remove(req)
-            for gid in {e.group_id for e in entries}:
-                st.blocked_requests.setdefault(gid, []).append(req)
-            return
-
     _execute_phase(st, req, next_phase)
     req.phase = next_phase
 
     # runSegment: assim que a entrada deste SN está no log (announce -> NotifyProxy), o laço do
     # grupo avança para o SN seguinte e cria a instância dele: o PREPARE do sucessor sai junto
-    # com a notificação/resposta ao cliente, e não depois dela. (Com ADeliver bloqueado a
-    # entrada não é anunciada, então o sucessor também espera.) Com líder diferente
+    # com a notificação/resposta ao cliente, e não depois dela. Com líder diferente
     # (Simple), o PREPARE sai do NOVO líder.
     if next_phase == Phase.COMMIT_NOTIFY:
         _open_successor(st, req)
-
-    # Depois de rodar ADeliver, tenta liberar instâncias que ficaram bloqueadas antes:
-    # o _try_deliver interno pode ter destravado várias entradas de uma vez (drainBuffer).
-    if next_phase == Phase.ADELIVER:
-        _release_unblocked(st, req.group_id)
 
 
 def _open_successor(st: SimState, req: RequestInfo):
@@ -506,47 +412,12 @@ def _open_successor(st: SimState, req: RequestInfo):
     st.current_request = saved_current
 
 
-def _release_unblocked(st: SimState, group_id: int):
-    """Libera instâncias bloqueadas pelo ADeliver deste grupo cujas entradas acabaram de ser
-    todas entregues (drainBuffer real). Continua a partir de ADELIVER (já executado): o
-    próximo tick avança para COMMIT_NOTIFY."""
-    blocked = st.blocked_requests.get(group_id)
-    if not blocked:
-        return
-    still_blocked = []
-    released = []
-    for req in blocked:
-        entries = getattr(req, '_delivery_entries', None)
-        if entries and all(e.delivered for e in entries):
-            released.append(req)
-        else:
-            still_blocked.append(req)
-    if still_blocked:
-        st.blocked_requests[group_id] = still_blocked
-    else:
-        st.blocked_requests.pop(group_id, None)
-
-    for req in released:
-        for gid, lst in list(st.blocked_requests.items()):
-            if req in lst:
-                lst.remove(req)
-                if not lst:
-                    st.blocked_requests.pop(gid, None)
-        st.log_event(Phase.ADELIVER, "ADeliver liberado",
-                     f"G{req.group_id} SN={req.sn}: GSN {[e.gsn for e in req._delivery_entries if e.gsn]} "
-                     f"finalmente entregue\nBatch retomado para COMMIT_NOTIFY",
-                     "green")
-        st.active_requests.append(req)
-
-
 def _execute_phase(st: SimState, req: RequestInfo, phase: Phase):
     """Executa a fase especificada."""
     if phase == Phase.CLIENT_SEND:
         _do_client_send(st, req)
     elif phase == Phase.BUCKET_ASSIGN:
         phases.phase_bucket_assign(st)
-    elif phase == Phase.GSN_ASSIGN:
-        phases.phase_gsn_assign(st)
     elif phase == Phase.PREPARE:
         phases.phase_prepare(st)
     elif phase == Phase.PROMISE:
@@ -559,8 +430,6 @@ def _execute_phase(st: SimState, req: RequestInfo, phase: Phase):
         phases.phase_commit(st)
     elif phase == Phase.COMMIT_NOTIFY:
         phases.phase_commit_notify(st)
-    elif phase == Phase.ADELIVER:
-        phases.phase_adeliver(st)
     elif phase == Phase.DONE:
         phases.phase_done(st)
 
@@ -586,19 +455,12 @@ def _generate_client_request(st: SimState, color: str) -> RequestInfo:
 
     cross_ratio_pct = round(st.cross_op_pct * 100)
     k1 = f"K{seq_nr:08d}"
-    force_cross = st.scenarios.get('cross_group', False) or st.scenarios.get('adeliver_block', False)
+    force_cross = st.scenarios.get('cross_group', False)
     if (seq_nr % 100) < cross_ratio_pct or force_cross:
         weights = parse_cross_op_group_weights(st.cross_op_group_weights)
         n_keys = pick_cross_op_group_count(seq_nr, weights)
         keys = [f"K{seq_nr + i * 1000:08d}" for i in range(n_keys)]
         touched = sorted({key_to_group(k, num_data_groups) for k in keys})
-        if st.scenarios.get('adeliver_block', False):
-            # Didático: garante 2 grupos diferentes (se as chaves colidem, afasta a segunda)
-            step = 1
-            while len(touched) < 2 and step < 400:
-                keys = [f"K{seq_nr:08d}", f"K{seq_nr + (step + 1) * 1000:08d}"]
-                touched = sorted({key_to_group(k, num_data_groups) for k in keys})
-                step += 1
         payload = "TX " + ",".join(keys)
     else:
         payload = f"GET {k1}"
@@ -635,9 +497,6 @@ def _generate_client_request(st: SimState, color: str) -> RequestInfo:
         color=color,
         kind="request",
     )
-    if is_cross or st.total_order == "global":  # GSN: cross-op sempre; single só em global
-        from mirbftview.engine.sequencer import next_gsn
-        req.gsn = next_gsn(st)
     return req
 
 
@@ -736,8 +595,8 @@ def simulate_ls_output(st: SimState) -> list[str]:
     lines.append("")
     lines.append(f"Grupos ({len(st.groups)}):")
     for g in st.groups:
-        label = "sequenciador GSN" if g.id == 0 else "dados"
-        lines.append(f"  G{g.id} ({label}): membros {g.members}")
+        if g.id != 0:
+            lines.append(f"  G{g.id}: membros {g.members}")
     return lines
 
 
@@ -880,7 +739,6 @@ def _api_payload_and_groups(st: SimState, parts: list[str]):
                 return None, None, f"grupo {gid} não existe (grupos de dados: {data_groups})"
             return f"APIDELETE {parts[2]}", [gid], ""
         # multicast <grupo[,grupo...]> <mensagem> -- igual cmd/orderingclient/apimode.go.
-        # A ordem (local/global) é do sistema (TotalOrder), não do comando.
         if verb == "multicast" and len(parts) >= 3:
             groups = sorted({int(g) for g in parts[1].split(",")})
             bad = [g for g in groups if g not in data_groups]
@@ -949,9 +807,6 @@ def inject_client_command(st: SimState, client_id: int, raw_text: str) -> str:
         color=color,
         kind="request",
     )
-    if req.is_cross_group or st.total_order == "global":  # GSN: cross-op sempre; single só em global
-        from mirbftview.engine.sequencer import next_gsn
-        req.gsn = next_gsn(st)
 
     st.active_requests.append(req)
     st.current_request = req
@@ -1025,10 +880,6 @@ def _trigger_node_failure(st: SimState, req: RequestInfo):
     grupo não troca de líder e para (ver _advance_instance); os outros grupos seguem."""
     from mirbftview.engine.failure import kill_node
     old_leader = req.leader
-    if old_leader == st.seq_leader:
-        # O líder do G0 é outro cenário (seq_failover): espera o lote de um grupo com outro líder.
-        st.scen_done.discard('node_failure')
-        return
     kill_node(st, old_leader, f"Cenario 'Falha de no': lider de G{req.group_id} caiu antes do ACCEPT")
 
 

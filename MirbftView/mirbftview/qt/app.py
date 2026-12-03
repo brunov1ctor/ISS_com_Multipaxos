@@ -11,7 +11,7 @@ from PySide6.QtGui import QResizeEvent
 from mirbftview.qt.theme import STYLESHEET, C
 from mirbftview.qt.widgets import GlassPanel, AmbientBackground
 from mirbftview.qt.canvas import NetworkCanvas
-from mirbftview.qt.panels import InfoPanel, BucketsPanel, ExecutionPanel, CommitChainPanel, EventLogPanel, GroupStatePanel
+from mirbftview.qt.panels import BucketsPanel, ExecutionPanel, CommitChainPanel, EventLogPanel, GroupStatePanel
 from mirbftview.qt.config_panel import ConfigPanel
 from mirbftview.qt.control_bar import ControlBar
 from mirbftview.qt.simulation import Simulation
@@ -123,23 +123,30 @@ class MirBFTViewWindow(QMainWindow):
         right_splitter.setStyleSheet(_TRANSPARENT_SPLITTER_QSS)
         right_splitter.setMinimumWidth(240)
 
-        right_splitter.addWidget(self._wrap(InfoPanel(self.sim)))
-        right_splitter.addWidget(self._wrap(ExecutionPanel(self.sim), scrollable=True))
-        right_splitter.addWidget(self._wrap(BucketsPanel(self.sim), scrollable=True))
+        right_top = QSplitter(Qt.Vertical)
+        right_top.setHandleWidth(5)
+        right_top.setStyleSheet(_TRANSPARENT_SPLITTER_QSS)
+        right_top.addWidget(self._wrap(ExecutionPanel(self.sim), scrollable=True))
+        right_top.addWidget(self._wrap(BucketsPanel(self.sim), scrollable=True))
+        right_top.setSizes([340, 260])
+        right_splitter.addWidget(right_top)
 
-        # GroupStatePanel no lugar do antigo GlobalOrderPanel (ADeliver) neste slot -- a pedido,
-        # o que fica visível por padrão agora é o dado de verdade que put/get/transfer grava
-        # (GroupState.data), não o mecanismo de entrega cross-group. GlobalOrderPanel continua
-        # existindo (global_order_panel.py), só não está mais aqui.
+        # GroupStatePanel: o dado que put/get/transfer grava (GroupState.data) em cada grupo.
         self._group_state = GroupStatePanel(self.sim)
         self._group_state.setMinimumHeight(60)
         right_splitter.addWidget(self._group_state)
 
-        right_splitter.setSizes([200, 200, 150, 120])
-        right_splitter.setStretchFactor(0, 2)
-        right_splitter.setStretchFactor(1, 2)
-        right_splitter.setStretchFactor(2, 1)
-        right_splitter.setStretchFactor(3, 1)
+        # Mesmos dois painéis e divisor da esquerda: GroupState alinhado à Cadeia de Commits,
+        # inclusive ao arrastar qualquer um dos dois divisores.
+        self._commit_chain.setMinimumHeight(110)
+        self._group_state.setMinimumHeight(110)
+        right_splitter.setSizes([600, 120])
+        right_splitter.setStretchFactor(0, 5)
+        right_splitter.setStretchFactor(1, 1)
+        self._left_v, self._right_v = left_v_splitter, right_splitter
+        left_v_splitter.splitterMoved.connect(lambda *_: self._align(self._left_v, self._right_v))
+        right_splitter.splitterMoved.connect(lambda *_: self._align(self._right_v, self._left_v))
+        QTimer.singleShot(0, lambda: self._align(self._left_v, self._right_v))
 
         h_splitter.addWidget(right_splitter)
 
@@ -154,6 +161,12 @@ class MirBFTViewWindow(QMainWindow):
         self._tl_timer.setInterval(80)
         self._tl_timer.timeout.connect(self._commit_chain.update)
         self._tl_timer.start()
+
+    def _align(self, src: QSplitter, dst: QSplitter):
+        """Iguala a altura do painel de baixo; se dst não comporta, src acompanha."""
+        dst.setSizes(src.sizes())
+        if dst.sizes() != src.sizes():
+            src.setSizes(dst.sizes())
 
     def _wrap(self, panel: QWidget, scrollable: bool = False) -> GlassPanel:
         shell = GlassPanel(radius=12, border_opacity=30)
@@ -204,14 +217,15 @@ class MirBFTViewWindow(QMainWindow):
 
     def resizeEvent(self, event: QResizeEvent):
         super().resizeEvent(event)
+        QTimer.singleShot(0, lambda: self._align(self._left_v, self._right_v))
         if self._config_shell.isVisible():
             self._position_config()
         if self._log_shell.isVisible():
             self._position_log()
 
     def _on_config_applied(self):
-        # Aplicar reinicia a simulação: sem isso sobram GSN/META e requisições em
-        # voo da configuração anterior (ex.: painel do Sequenciador com senhas antigas).
+        # Aplicar reinicia a simulação: sem isso sobram requisições em voo da
+        # configuração anterior.
         info = self.sim.info_text
         self._control_bar._reset()
         self.sim.info_text = info

@@ -79,6 +79,25 @@ class Simulation:
     @property
     def pending_info(self): return self._st.pending_info
     @property
+    def node_log(self): return self._st.node_log
+    @property
+    def node_held(self): return self._st.node_held
+
+    def node_waiting(self, node_id: int) -> str:
+        """O que o nó espera para aplicar o próximo item (ordem global)."""
+        d = self._st.node_dec.get(node_id)
+        return d["wait"] if d else ""
+
+    def node_pending(self, node_id: int) -> list:
+        """Itens decididos que o nó ainda não aplicou, em ordem de posição (ordem global)."""
+        d = self._st.node_dec.get(node_id)
+        return [e for _, e in sorted(d["ready"], key=lambda t: t[0])] if d else []
+
+    def node_inversions(self, node_id: int):
+        """Pares que este nó aplicou em ordem diferente de outro nó (ver engine/node_log.py)."""
+        from mirbftview.engine.node_log import inversions
+        return inversions(self._st, node_id)
+    @property
     def round_count(self): return self._st.round_count
 
     def bucket_lists(self, node_id: int):
@@ -91,8 +110,6 @@ class Simulation:
     # Counters expostos para painéis
     @property
     def _sn(self): return self._st.current_request.sn if self._st.current_request else 0
-    @property
-    def _gsn(self): return self._st.gsn
     @property
     def _committed(self): return self._st.committed
     @property
@@ -115,16 +132,6 @@ class Simulation:
     @property
     def epoch_mgr(self): return self._st.epoch_mgr
 
-    # Delivery (ADeliver) exposto para painéis
-    @property
-    def delivery(self): return self._st.delivery
-
-    # GSN counter e META stream expostos para painéis
-    @property
-    def gsn(self): return self._st.gsn
-    @property
-    def meta_stream(self): return self._st.meta_stream
-
     # Commit history for visual chain
     @property
     def commit_history(self): return self._st.commit_history
@@ -132,10 +139,6 @@ class Simulation:
     # Pipeline: requests ativas
     @property
     def active_requests(self): return self._st.active_requests
-
-    # Requests genuinamente bloqueadas pelo ADeliver (BufferCommit real)
-    @property
-    def blocked_requests(self): return self._st.blocked_requests
 
     # Steady-state flag
     @property
@@ -254,8 +257,6 @@ class Simulation:
             self._st.checkpoint_interval = kwargs['checkpoint_interval']
         if 'cross_op_pct' in kwargs:
             self._st.cross_op_pct = kwargs['cross_op_pct']
-        if 'total_order' in kwargs:
-            self._st.total_order = kwargs['total_order']
         if 'leader_policy' in kwargs:
             self._st.leader_policy = kwargs['leader_policy']
         if 'cross_op_group_weights' in kwargs:
@@ -263,8 +264,6 @@ class Simulation:
         if 'view_change_timeout' in kwargs:
             self._st.view_change_timeout = kwargs['view_change_timeout']
         self._st.node_buckets = {}
-        self._st.global_deliver = {}
-        self._st.seq_leader = None
         self._st.bucket_born.clear()
         self._st.rebuild_managers()
 
@@ -283,12 +282,8 @@ class Simulation:
         if enabled:  # (re)arma: dispara de novo no 2º lote a partir de agora
             self._st.scen_done.discard(key)
             self._st.scen_seen.pop(key, None)
-        if key == "seq_failover" and enabled:
-            # (Re)arma a falha: o líder ATUAL do grupo 0 cai na 3ª numeração de GSN dele.
-            # Sobrevive a Reset/Aplicar (o cenário fica em st.scenarios).
-            from mirbftview.engine.sequencer import ensure_seq
-            ensure_seq(self._st)
-            self._st.seq_failover_done = False
+            if key == "commit_atrasado":
+                self._st.order_demo = 0
         status = "LIGADO" if enabled else "DESLIGADO"
         name = label or key
         self._st.log_event(Phase.SCENARIO, "Cenario", f"[{status}] {name}", "accent")

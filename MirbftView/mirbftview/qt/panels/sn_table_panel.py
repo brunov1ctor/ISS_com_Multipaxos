@@ -22,7 +22,7 @@ _TPS = 62               # ticks por segundo simulado (igual a engine.phases.TICK
 _PHASE_NAMES = {
     Phase.PREPARE: "Prepare", Phase.PROMISE: "Promise", Phase.BATCH_CUT: "Corte",
     Phase.ACCEPT: "Accept", Phase.ACCEPTED: "Accepted", Phase.COMMIT: "Commit",
-    Phase.ADELIVER: "Deliver", Phase.COMMIT_NOTIFY: "Notify", Phase.DONE: "Concluída",
+    Phase.COMMIT_NOTIFY: "Notify", Phase.DONE: "Concluída",
     Phase.RETRANSMIT: "Retransmit", Phase.VIEW_CHANGE: "View change", Phase.CHECKPOINT: "Checkpoint",
 }
 

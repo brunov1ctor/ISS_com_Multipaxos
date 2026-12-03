@@ -9,6 +9,7 @@ from PySide6.QtGui import (
 
 from mirbftview.qt.theme import C
 from mirbftview.qt.canvas._constants import GROUP_COLORS
+from mirbftview.qt.panels._helpers import command_summary
 from mirbftview.engine.phases import BUCKET_ENTER_TICKS, BUCKET_LEAVE_TICKS, CROSS_PULSE_TICKS, TICKS_PER_SEC
 from mirbftview.qt.simulation import Simulation, Phase
 
@@ -139,7 +140,7 @@ class BucketsPanel(QWidget):
     def _grid_shape(self):
         em = self.sim.epoch_mgr
         rows = em.bucket_stride
-        cols = max(len(em.buckets_of_group(0)), 1)  # G0 é o que tem mais buckets
+        cols = max(len(em.buckets_of_group(0)), 1)  # o slot 0 é o que tem mais buckets
         return rows, cols
 
     def minimumSizeHint(self):
@@ -214,7 +215,7 @@ class BucketsPanel(QWidget):
         nid = node.id
         owner = self.sim.epoch_mgr.bucket_owner(i)
         # O nó tem TODOS os buckets na memória, mas só recebe pedidos dos grupos dele.
-        member = owner == 0 or (owner < len(self.sim.groups) and nid in self.sim.groups[owner].members)
+        member = 0 < owner < len(self.sim.groups) and nid in self.sim.groups[owner].members
 
         p.save()
         if not member:
@@ -249,16 +250,19 @@ class BucketsPanel(QWidget):
         meta_of = self.sim.bucket_meta
         cross_col = QColor("#FF3DF2")
 
+        avail = rect.width() - 10 - 14
+        cap = rect.width() - 10 if len(contents) == 1 else avail / 2 - chip_gap
+
         def chip_text(label):
-            # "c0#12" -> "0#12"; cross-op ganha uma estrela
-            t = label[1:] if label.startswith("c") else label
-            return ("\u2605" if meta_of.get(label, {}).get("cross") else "") + t
+            # comando do pedido numa linha (\u2026 se n\u00e3o couber); cross-op ganha uma estrela
+            m = meta_of.get(label, {})
+            t = ("\u2605" if m.get("cross") else "") + (command_summary(m.get("payload") or "") or label)
+            return fm.elidedText(t, Qt.ElideRight, int(cap - 6))
 
         # Quais pastilhas cabem (largura de cada uma = largura do texto)
         widths = [fm.horizontalAdvance(chip_text(l)) + 6 for l in contents]
         shown_from = len(contents)
         used = 0
-        avail = rect.width() - 10 - 14
         while shown_from > 0 and used + widths[shown_from - 1] + chip_gap <= avail:
             shown_from -= 1
             used += widths[shown_from] + chip_gap
@@ -300,7 +304,7 @@ class BucketsPanel(QWidget):
             p.setFont(QFont("Segoe UI", 6, QFont.Bold))
             p.drawText(QRectF(cx - r, cy - r, r * 2, r * 2), Qt.AlignCenter, str(len(contents)))
 
-            # Pedidos como pastilhas COM RÓTULO (cliente#sn), na ordem em que CHEGARAM A ESTE
+            # Pedidos como pastilhas COM O COMANDO, na ordem em que CHEGARAM A ESTE
             # NÓ, na cor do pedido; cross-ops em magenta com estrela. Ao entrar, a pastilha cai
             # de cima, cresce e ganha um anel.
             xk = x0
@@ -472,11 +476,11 @@ class BucketsPanel(QWidget):
         owner = em.bucket_owner(bid)
         ng = em.bucket_stride
         mine = em.buckets_of_group(owner)
-        member = owner == 0 or (owner < len(sim.groups) and nid in sim.groups[owner].members)
+        member = 0 < owner < len(sim.groups) and nid in sim.groups[owner].members
 
         lines = [f"Bucket {bid} no {node.name if node else nid} - dono: G{owner}"]
         if owner == 0:
-            lines.append("G0 = Sequenciador: mensagens SYSTEM (GSN/META), nao pedidos de cliente.")
+            lines.append("Slot 0 sem uso: a numeracao dos buckets conta o grupo 0, mas nenhum pedido vai para ele.")
         elif not member:
             lines.append(f"Este no NAO pertence ao G{owner}: tem o bucket na memoria, mas nunca")
             lines.append("recebe pedidos dele (o proxy so envia aos membros do grupo).")
@@ -496,7 +500,8 @@ class BucketsPanel(QWidget):
             "Fila (na ordem de chegada a este no):",
         ]
         for item in contents[:12]:
-            lines.append(f"  {item}")
+            cmd = command_summary(sim.bucket_meta.get(item, {}).get("payload") or "")
+            lines.append(f"  {item}  {cmd}".rstrip())
         if len(contents) > 12:
             lines.append(f"  ... +{len(contents) - 12} mais")
         if not contents:

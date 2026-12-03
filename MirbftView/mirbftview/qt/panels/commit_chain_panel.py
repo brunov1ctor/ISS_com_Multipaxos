@@ -1,23 +1,20 @@
-"""CommitChainPanel — o log replicado como GRADE: posição SN = linha * stride + (coluna - 1).
+"""CommitChainPanel — o log replicado como GRADE: posição SN = linha * stride + coluna.
 
-Igual ao "Partitioning the log" do ISS, mas só entre os grupos de DADOS: o SN de um grupo g
+Igual ao "Partitioning the log" do ISS, mas entre os grupos de dados: o SN de um grupo g
 (0-based, ver EpochManager.data_group_ids) é idx, idx+stride, idx+2*stride... (entrelaçado),
-onde stride = nº de grupos de dados. O grupo 0 (Sequenciador) nunca comita nada no log --
-fix aplicado em multipaxosgroup.go/GetDataGroupIndex -- então ele NÃO entra nesse stride;
-a coluna 0 desta grade é reservada só visualmente pra mostrar o estado do Sequenciador ao
-lado do log, sem ocupar nenhum SN real. Uma posição vazia é um SN de grupo de dados ainda
-não decidido.
+onde stride = nº de grupos de dados. Cada nó aplica esses SNs em ordem, só dos seus grupos
+(engine/node_log.py). Uma posição vazia é um SN ainda não decidido.
 """
 
-import math
 
 from PySide6.QtWidgets import QWidget, QSizePolicy
 from PySide6.QtCore import Qt, QRectF, QPointF, QTimer
 from PySide6.QtGui import QPainter, QPainterPath, QColor, QLinearGradient, QPen, QBrush, QFont, QFontMetrics
 
 from mirbftview.qt.theme import C
-from mirbftview.qt.simulation import Simulation, MsgType
+from mirbftview.qt.simulation import Simulation
 from mirbftview.qt.canvas._constants import GROUP_COLORS
+from mirbftview.qt.panels._helpers import command_summary
 
 _TOP = 44          # abaixo do título, da legenda e dos cabeçalhos de coluna
 _ROW_H = 62
@@ -44,12 +41,6 @@ class CommitChainPanel(QWidget):
         self._new_block_ttl = 0       # animação de entrada
         self._last_count = 0
         self._cells: dict[int, QRectF] = {}
-        # G0 (Sequenciador) trabalhando: sem entrada no log, então a coluna dele anima enquanto ele atua
-        self._g0_text = ""          # o que o sequenciador está fazendo agora
-        self._g0_until = 0           # tick até o qual a animação continua (fica um instante após a mensagem chegar)
-        self._last_gsn_seen = 0
-        self._g0_prev: dict = {}       # variável -> último valor desenhado
-        self._g0_changed: dict = {}    # variável -> tick da última mudança (destaque)
         self._timer = QTimer(self)
         self._timer.setInterval(60)
         self._timer.timeout.connect(self._on_tick)
@@ -62,19 +53,17 @@ class CommitChainPanel(QWidget):
         return self.sim.epoch_mgr.data_group_ids()
 
     def _stride(self) -> int:
-        """Nº de grupos de DADOS -- é o real divisor do SN (runSegment fixed), sem contar G0."""
+        """Nº de grupos de dados: o divisor do SN (runSegment)."""
         return max(self.sim.epoch_mgr.sn_stride, 1)
 
     def _cols(self) -> int:
-        """Colunas VISUAIS: col 0 é reservada pro Sequencer (G0), col 1..N são os grupos de
-        dados. Diferente de `_stride()` -- o SN real nunca passa pela coluna do Sequencer."""
-        return len(self._data_gids()) + 1
+        """Uma coluna por grupo de dados."""
+        return len(self._data_gids())
 
     def _gid_of_col(self, col: int) -> int | None:
-        """Group ID real mostrado na coluna visual `col` (None pra col 0 = Sequencer)."""
-        idx = col - 1
+        """Group ID mostrado na coluna `col`."""
         ids = self._data_gids()
-        return ids[idx] if 0 <= idx < len(ids) else None
+        return ids[col] if 0 <= col < len(ids) else None
 
     def _by_sn(self) -> dict:
         return {e["sn"]: e for e in self.sim.commit_history}
@@ -108,144 +97,7 @@ class CommitChainPanel(QWidget):
             self._scroll_y = self._view_h() - bottom
         self._clamp_scroll(rows)
 
-    def _update_g0(self):
-        """Detecta o Sequenciador agindo: GSN_REQUEST/GSN_RESPONSE em voo (atribuindo o GSN) ou
-        META_STREAM em voo (espalhando o META). Ao terminar, a animação ainda dura ~1,2 s."""
-        sim = self.sim
-        now = sim.tick_count
-        metas = sim.meta_stream
-        last = metas[-1] if metas else None
-        if last is not None and last["gsn"] != self._last_gsn_seen:
-            self._last_gsn_seen = last["gsn"]
-            self._g0_until = max(self._g0_until, now + 75)
-            self._g0_text = f"GSN {last['gsn']} \u2192 " + ",".join(f"G{g}" for g in last["groups"])
-        elif last is None:
-            self._last_gsn_seen = 0
-        for m in sim.messages:
-            if m.progress >= 1.0:
-                continue
-            if m.msg_type in (MsgType.GSN_REQUEST, MsgType.GSN_RESPONSE):
-                self._g0_until = max(self._g0_until, now + 40)
-                self._g0_text = "atribuindo GSN"
-            elif m.msg_type == MsgType.META_STREAM:
-                self._g0_until = max(self._g0_until, now + 40)
-                if last is not None:
-                    self._g0_text = f"META gsn={last['gsn']}"
-
-    def _g0_vars(self):
-        """Variáveis do Sequencer (sequencer.go) na ordem de exibição: (chave, texto)."""
-        sim = self.sim
-        members = sim.groups[0].members if sim.groups and sim.groups[0].members else []
-        st = sim._st
-        leader = st.seq_leader if getattr(st, "seq_leader", None) is not None else (min(members) if members else 0)
-        term = getattr(st, "seq_term", 0)
-        metas = list(sim.meta_stream)
-        out = [("nextGSN", str(sim.gsn + 1)),
-               ("leader", f"N{leader}  term {term}"),
-               ("reserva", f"≤{getattr(st, 'seq_confirmed', 0)} (maioria)")]
-        acc = getattr(st, "seq_accepted", {})
-        if acc:
-            down = getattr(st, "seq_down", set())
-            out.append(("aceito", " ".join(f"N{n}{'✗' if n in down else ''}={v}" for n, v in sorted(acc.items()))))
-        for a, b in getattr(st, "seq_skips", [])[-1:]:
-            out.append(("skip", f"{a}..{b}"))
-        out += [
-               ("metadata", f"{len(metas)} GSN(s)" if metas else "vazio")]
-        for m in reversed(metas[-3:]):
-            out.append((f"meta{m['gsn']}", f"{m['gsn']} \u2192 " + ",".join(f"G{g}" for g in m["groups"])))
-        dlv = sim.delivery
-        if dlv is not None:
-            data = [g.id for g in sim.groups if g.id != 0]
-            last = dlv._last_delivered_gsn
-            for i in range(0, len(data), 2):
-                pair = data[i:i + 2]
-                out.append((f"lastDel{i}", "   ".join(f"G{g}={last.get(g, 0)}" for g in pair)))
-        return out
-
-    def _draw_g0_vars(self, p, rect):
-        """Painel do Sequencer na coluna do G0: as variáveis que ele usa e atualiza. O que acabou de
-        mudar acende em dourado; enquanto ele atua, o painel pulsa. Não é entrada de log."""
-        t = self.sim.tick_count
-        gcol = QColor(GROUP_COLORS[0])
-        active = self._g0_active()
-        beat = 0.5 + 0.5 * math.sin(t * 0.22)
-
-        path = QPainterPath()
-        path.addRoundedRect(rect, 6, 6)
-        fill = QColor(gcol)
-        fill.setAlpha(int(30 + (45 * beat if active else 0)))
-        p.fillPath(path, fill)
-        if active:
-            for k in range(2):
-                ph = ((t * 0.03) + k * 0.5) % 1.0
-                ring = QColor(gcol)
-                ring.setAlpha(int(190 * (1 - ph)))
-                p.setPen(QPen(ring, 2.0))
-                p.setBrush(Qt.NoBrush)
-                grow = 1 + 6 * ph
-                rp = QPainterPath()
-                rp.addRoundedRect(rect.adjusted(-grow, -grow, grow, grow), 8, 8)
-                p.drawPath(rp)
-        border = QColor(gcol)
-        border.setAlpha(int(170 + 70 * beat) if active else 120)
-        pen = QPen(border, 1.5)
-        pen.setStyle(Qt.SolidLine if active else Qt.DashLine)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(path)
-
-        p.save()
-        p.setClipRect(rect.adjusted(2, 2, -2, -2))
-        x, y = rect.x() + 7, rect.y() + 4
-        p.setPen(gcol)
-        p.setFont(QFont("Segoe UI", 7, QFont.Bold))
-        title = "\u2699 Sequencer" + (f" \u00b7 {self._g0_text}" if active and self._g0_text else "")
-        p.drawText(QRectF(x, y, rect.width() - 10, 11), Qt.AlignLeft | Qt.AlignVCenter, title)
-        y += 13
-
-        # Reset zera o relógio da simulação: marcas de mudança do relógio antigo ficariam "no
-        # futuro" (tempo decorrido negativo -> alpha > 255). Descarta essas marcas.
-        if any(v > t for v in self._g0_changed.values()):
-            self._g0_changed = {k: v for k, v in self._g0_changed.items() if v <= t}
-        # Detecta mudanças (para acender o que mudou)
-        vars_ = self._g0_vars()
-        for key, val in vars_:
-            if self._g0_prev.get(key) != val:
-                if key in self._g0_prev or key == "nextGSN":
-                    self._g0_changed[key] = t
-                self._g0_prev[key] = val
-        line_h = 10
-        fm_font = QFont("Consolas", 7)
-        p.setFont(fm_font)
-        for key, val in vars_:
-            if y + line_h > rect.bottom() - 2:
-                break
-            changed = t - self._g0_changed.get(key, -999) < 70
-            if changed:
-                glow = QColor(C["gold"])
-                glow.setAlpha(max(0, min(255, int(70 * (1 - (t - self._g0_changed[key]) / 70)) + 25)))
-                p.setPen(Qt.NoPen)
-                p.setBrush(glow)
-                p.drawRoundedRect(QRectF(rect.x() + 3, y - 1, rect.width() - 6, line_h + 1), 3, 3)
-            name = key if not key.startswith(("meta", "lastDel")) or key == "metadata" else ""
-            if key.startswith("meta") and key != "metadata":
-                name = "  "
-            if key.startswith("lastDel"):
-                name = "lastDel" if key == "lastDel0" else ""
-            if name:
-                p.setPen(QColor(C["text3"]))
-                p.drawText(QRectF(x, y, 56, line_h), Qt.AlignLeft | Qt.AlignVCenter, name)
-            p.setPen(QColor(C["gold"]) if changed else QColor(C["text"]))
-            p.drawText(QRectF(x + (56 if name.strip() else 12), y, rect.width() - 70, line_h),
-                       Qt.AlignLeft | Qt.AlignVCenter, val)
-            y += line_h
-        p.restore()
-
-    def _g0_active(self) -> bool:
-        return self.sim.tick_count < self._g0_until
-
     def _on_tick(self):
-        self._update_g0()
         if self._new_block_ttl > 0:
             self._new_block_ttl -= 1
         history = self.sim.commit_history
@@ -324,7 +176,7 @@ class CommitChainPanel(QWidget):
         p.setPen(QColor(C["text3"]))
         p.setFont(QFont("Segoe UI", 6))
         p.drawText(QRectF(10, 18, w - 20, 12), Qt.AlignLeft,
-                   "posição = SN (linha × nº de grupos de dados + coluna-1) | col.0 = Sequenciador (fora do log) | vazio = SN ainda não decidida")
+                   "posição = SN (linha × nº de grupos de dados + coluna) | vazio = SN ainda não decidida")
 
         history = self.sim.commit_history
         by_sn = self._by_sn()
@@ -347,16 +199,8 @@ class CommitChainPanel(QWidget):
         for col in range(cols):
             gid = self._gid_of_col(col)
             gc_ = QColor(GROUP_COLORS[gid % len(GROUP_COLORS)]) if gid is not None else QColor(GROUP_COLORS[0])
-            if col == 0 and self._g0_active():
-                beat = 0.5 + 0.5 * math.sin(self.sim.tick_count * 0.22)
-                glow = QColor(gc_)
-                glow.setAlpha(int(40 + 70 * beat))
-                p.setPen(Qt.NoPen)
-                p.setBrush(glow)
-                p.drawRoundedRect(QRectF(x_of(col) + cw / 2 - 34, 28, 68, 15), 7, 7)
             p.setPen(gc_)
-            label = f"G{gid}" if gid is not None else "G0"
-            label += " (seq.)" if col == 0 else ""
+            label = f"G{gid}"
             p.drawText(QRectF(x_of(col), 30, cw, 12), Qt.AlignCenter, label)
 
         # Grade rolável, recortada abaixo do cabeçalho
@@ -367,7 +211,7 @@ class CommitChainPanel(QWidget):
         last_sn = history[-1]["sn"] if history else -1
         for sn in range(rows * stride):
             row, idx = divmod(sn, stride)
-            col = idx + 1  # +1 porque col 0 é reservada pro Sequencer, fora do stride do SN
+            col = idx
             y = _TOP + self._scroll_y + row * self._row_pitch()
             if y + _ROW_H < _TOP - 4 or y > h:
                 continue
@@ -402,7 +246,6 @@ class CommitChainPanel(QWidget):
                 p.drawPath(path)
         p.restore()
 
-        self._draw_g0_vars(p, QRectF(x_of(0), _TOP - 2, cw, h - _TOP - 2))
 
         if self._clicked_sn in by_sn and self._clicked_sn in self._cells:
             self._draw_popup(p, w, h, by_sn[self._clicked_sn], self._cells[self._clicked_sn])
@@ -413,11 +256,6 @@ class CommitChainPanel(QWidget):
         path = QPainterPath()
         path.addRoundedRect(rect, 6, 6)
         in_progress = inst is not None
-        if col == 0 and self._g0_active():
-            self._draw_g0_active(p, rect, sn, gcol)
-            return
-        if col == 0:
-            p.setOpacity(0.35)
         pen = QPen(QColor(gcol.red(), gcol.green(), gcol.blue(), 200 if in_progress else 70), 1.2)
         pen.setStyle(Qt.DashLine)
         p.setPen(pen)
@@ -476,66 +314,21 @@ class CommitChainPanel(QWidget):
         p.setFont(QFont("Segoe UI", 7, QFont.Bold))
         p.drawText(QRectF(rect.x(), rect.y() + 33, rect.width(), 12), Qt.AlignCenter,
                    f"{n} ped. · N{entry['leader']}" if n else f"NOP · N{entry['leader']}")
-        p.setPen(QColor(C["text3"]))
-        p.setFont(QFont("Consolas", 6))
-        p.drawText(QRectF(rect.x(), rect.y() + 47, rect.width(), 10), Qt.AlignCenter, entry["hash"])
-
-    def _draw_g0_active(self, p, rect, sn, gcol):
-        """Célula do G0 enquanto o Sequenciador atua: anéis pulsantes, cor viva e o que ele faz.
-        Não é entrada de log (o G0 não roda ISS): só mostra que ele está trabalhando."""
-        t = self.sim.tick_count
-        beat = 0.5 + 0.5 * math.sin(t * 0.22)
-        path = QPainterPath()
-        path.addRoundedRect(rect, 6, 6)
-        fill = QColor(gcol)
-        fill.setAlpha(int(25 + 45 * beat))
-        p.fillPath(path, fill)
-        for k in range(2):
-            ph = ((t * 0.03) + k * 0.5) % 1.0
-            ring = QColor(gcol)
-            ring.setAlpha(int(200 * (1 - ph)))
-            p.setPen(QPen(ring, 2.0))
-            p.setBrush(Qt.NoBrush)
-            grow = 1 + 7 * ph
-            rp = QPainterPath()
-            rp.addRoundedRect(rect.adjusted(-grow, -grow, grow, grow), 8, 8)
-            p.drawPath(rp)
-        border = QColor(gcol)
-        border.setAlpha(int(150 + 90 * beat))
-        pen = QPen(border, 1.6)
-        pen.setStyle(Qt.DashLine)
-        p.setPen(pen)
-        p.drawPath(path)
-        p.setPen(QColor(255, 255, 255, 120))
-        p.setFont(QFont("Consolas", 8, QFont.Bold))
-        p.drawText(QRectF(rect.x(), rect.y() + 5, rect.width(), 14), Qt.AlignCenter, f"SN{sn}")
-        if sn == 0:
-            p.setPen(gcol)
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
-            p.drawText(QRectF(rect.x() + 2, rect.y() + 22, rect.width() - 4, 14), Qt.AlignCenter,
-                       "\u2699 Sequenciador")
-            p.setPen(QColor(255, 255, 255, 230))
-            p.setFont(QFont("Consolas", 7))
-            p.drawText(QRectF(rect.x() + 2, rect.y() + 38, rect.width() - 4, 14), Qt.AlignCenter,
-                       self._g0_text or "atuando")
-            p.setPen(QColor(C["text3"]))
-            p.setFont(QFont("Segoe UI", 6))
-            p.drawText(QRectF(rect.x() + 2, rect.y() + 49, rect.width() - 4, 10), Qt.AlignCenter,
-                       "(não é entrada do log)")
 
     def _draw_items(self, p, rect, entry, lc):
-        """Os pedidos DENTRO do batch desta SN, como pastilhas com o rótulo (cliente#sn). Cross-op
-        em magenta com estrela: o mesmo rótulo aparece nas SNs de todos os grupos que ela toca."""
+        """Os pedidos DENTRO do batch desta SN, como pastilhas com o comando, numa linha só (o que
+        não couber vira … ou +N). Cross-op em magenta com estrela: aparece em todos os grupos que toca."""
         items = entry.get("items") or []
         if not items:
             return
         font = QFont("Consolas", 6, QFont.Bold)
         fm = QFontMetrics(font)
         h, gap = 12, 3
-        texts = [("★" if it["cross"] else "") + (it["label"][1:] if it["label"].startswith("c") else it["label"])
-                 for it in items]
-        widths = [fm.horizontalAdvance(t) + 6 for t in texts]
         avail = rect.width() - 10
+        cap = avail if len(items) == 1 else (avail - 16 - gap) / 2
+        texts = [fm.elidedText(("★" if it["cross"] else "") + (command_summary(it.get("payload", "")) or it["label"]),
+                               Qt.ElideRight, int(cap - 6)) for it in items]
+        widths = [fm.horizontalAdvance(t) + 6 for t in texts]
         shown, used = 0, 0
         for w in widths:
             reserve = 16 if len(items) - shown - 1 > 0 else 0
@@ -572,9 +365,9 @@ class CommitChainPanel(QWidget):
             f"Checkpoint: {entry['checkpoint_idx']}",
             f"Digest: {entry['hash']}",
             f"Pedidos no batch: {entry.get('n', '?')}",
-            *[f"  {it['label']}" + (f"  (cross, GSN {it['gsn']})" if it["cross"] else "")
+            *[f"  {it['label']}  {command_summary(it.get('payload', ''))}" + ("  (cross)" if it["cross"] else "")
               for it in (entry.get("items") or [])[:6]],
-            f"Cross-group: {'Sim (GSN=' + str(entry['gsn']) + ')' if entry['is_cross'] else 'Nao'}",
+            f"Cross-group: {'Sim' if entry['is_cross'] else 'Nao'}",
             "Quorum: atingido ✓",
         ]
         p.setFont(QFont("Segoe UI", 7))

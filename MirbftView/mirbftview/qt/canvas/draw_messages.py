@@ -103,10 +103,10 @@ def draw_messages(p, sim, node_pos, client_pos):
         p.setBrush(QBrush(glow))
         p.drawEllipse(QPointF(x, y), 14, 14)
 
-        # Partícula. Cross-op (GSN atribuído e mais de um grupo tocado): núcleo em tom mais
-        # CLARO e anel escuro pulsante, em todas as fases dela (pedido, META, cópias, ACCEPT...).
+        # Partícula. Cross-op (mais de um grupo tocado): núcleo em tom mais CLARO e anel
+        # escuro pulsante, em todas as fases dela (pedido, cópias, ACCEPT...).
         snap = msg.req_snapshot or {}
-        is_cross = snap.get("gsn", 0) > 0 and len(snap.get("touched_groups", [])) > 1
+        is_cross = len(snap.get("touched_groups", [])) > 1
         if is_cross:
             pulse = 0.5 + 0.5 * math.sin(sim.tick_count * 0.18)
             ring_c = QColor(color).darker(190)

@@ -96,15 +96,6 @@ def _draw_eye(p, cx, cy, color, hidden):
         p.drawLine(QPointF(cx - 7, cy + 6), QPointF(cx + 7, cy - 6))
 
 
-def _seq_leader(sim):
-    """Líder ATUAL do sequenciador (grupo 0); muda após a eleição do cenário de falha."""
-    st = getattr(sim, "_st", sim)
-    lid = getattr(st, "seq_leader", None)
-    if lid is not None:
-        return lid
-    return min(sim.groups[0].members) if sim.groups and sim.groups[0].members else 0
-
-
 def _down(sim):
     return getattr(getattr(sim, "_st", sim), "down_nodes", set())
 
@@ -119,41 +110,6 @@ def draw_groups(p, sim, node_pos, hidden=None, eye_rects=None):
         return
     gcx = sum(pt.x() for pt in all_pts) / len(all_pts)
     gcy = sum(pt.y() for pt in all_pts) / len(all_pts)
-
-    # G0 (Sequenciador): contém TODOS os nós. Contorno pontilhado por fora, sem
-    # preenchimento (cobriria o desenho), desenhado antes das manchas dos outros grupos.
-    g0 = next((g for g in sim.groups if g.id == 0 and g.members), None)
-    if g0 is not None:
-        g0_points = [node_pos[nid] for nid in g0.members if nid in node_pos and nid not in _down(sim)]
-        if g0_points:
-            g0_color = QColor(GROUP_COLORS[0 % len(GROUP_COLORS)])
-            offsets = _group_offsets(sim)
-            widest = max(offsets.values(), default=_GROUP_BASE_EXTRA)
-            shape0 = _enclosing_shape(g0_points, extra=max(16, widest + 12))
-            off0 = 0 in hidden
-            if not off0:
-                fill0 = QColor(g0_color)
-                fill0.setAlpha(6)
-                p.setPen(Qt.NoPen)
-                p.setBrush(fill0)
-                p.drawPath(shape0)
-                border0 = QColor(g0_color)
-                border0.setAlpha(120)
-                p.setPen(QPen(border0, 1.4, Qt.DotLine))
-                p.setBrush(Qt.NoBrush)
-                p.drawPath(shape0)
-            # Nome no ponto mais alto do contorno, fora dele
-            top = shape0.boundingRect()
-            name_c = QColor(g0_color)
-            name_c.setAlpha(110 if off0 else 255)
-            p.setPen(name_c)
-            p.setFont(QFont("Segoe UI", 8, QFont.Bold))
-            p.drawText(QRectF(top.center().x() - 90, top.top() - 16, 180, 14), Qt.AlignCenter, g0.name)
-            tw = p.fontMetrics().horizontalAdvance(g0.name)
-            ex, ey = top.center().x() + tw / 2 + 11, top.top() - 9
-            _draw_eye(p, ex, ey, g0_color, off0)
-            if eye_rects is not None:
-                eye_rects[0] = QRectF(ex - 9, ey - 8, 18, 16)
 
     label_slots: dict = {}
     for group in sim.groups:
@@ -228,7 +184,7 @@ def draw_nodes(p, sim, node_pos, msg_color):
             focus_groups.add(req.group_id)
         else:
             focus_groups.update(req.touched_groups or [req.group_id])
-    busy = (Phase.ACCEPT, Phase.ACCEPTED, Phase.COMMIT, Phase.ADELIVER, Phase.COMMIT_NOTIFY)
+    busy = (Phase.ACCEPT, Phase.ACCEPTED, Phase.COMMIT, Phase.COMMIT_NOTIFY)
     focus = [i for i in instances
              if i.group_id in focus_groups or (i.members and i.phase in busy)]
     leader_nodes = {i.leader for i in focus}
@@ -248,11 +204,6 @@ def draw_nodes(p, sim, node_pos, msg_color):
         if inst.members:
             text += f" \u00b7 {len(inst.members)} ped."
         labels.setdefault(inst.leader, []).append((text, _color(inst.color, C["phase_prepare"])))
-    # Líder do sequenciador (grupo 0): muda após a eleição do cenário de falha.
-    _st = getattr(sim, "_st", sim)
-    if getattr(_st, "seq_leader", None) is not None:
-        labels.setdefault(_st.seq_leader, []).insert(
-            0, (f"★ LÍDER G0 (seq.) · term {getattr(_st, 'seq_term', 0)}", QColor("#22D3EE")))
     for (cid, csn), info in pending.items():
         labels.setdefault(info["proxy"], []).append(
             (f"\U0001f4ec PROXY \u00b7 {info['name']} #{csn}", _color(info.get("color"), "#FF5A5A")))
@@ -377,45 +328,3 @@ def draw_clients(p, sim, client_pos):
         p.drawText(rect, Qt.AlignCenter, client.name)
 
 
-def draw_sequencer_glow(p, sim, node_pos):
-    meta = sim.meta_stream
-    if not meta:
-        return
-    seq_id = _seq_leader(sim)
-    pos = node_pos.get(seq_id)
-    if pos is None:
-        return
-    gsn_val = sim.gsn
-    if gsn_val <= 0:
-        return
-    glow = QRadialGradient(pos, 55)
-    gc = QColor("#A855F7")
-    gc.setAlpha(35)
-    glow.setColorAt(0.0, gc)
-    gc2 = QColor("#D500F9")
-    gc2.setAlpha(15)
-    glow.setColorAt(0.6, gc2)
-    glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-    p.setPen(Qt.NoPen)
-    p.setBrush(QBrush(glow))
-    p.drawEllipse(pos, 55, 55)
-    p.setPen(QColor("#A855F7"))
-    p.setFont(QFont("Segoe UI", 7, QFont.Bold))
-    p.drawText(QRectF(pos.x() - 30, pos.y() + 38, 60, 12), Qt.AlignCenter, f"SEQ GSN={gsn_val}")
-
-
-def draw_meta_broadcast_lines(p, sim, node_pos):
-    if sim.phase != Phase.GSN_ASSIGN:
-        return
-    seq_id = _seq_leader(sim)
-    seq_pos = node_pos.get(seq_id)
-    if seq_pos is None:
-        return
-    pen = QPen(QColor("#A855F7"), 1.5, Qt.DashLine)
-    p.setPen(pen)
-    for nid in sim.groups[0].members:
-        if nid == seq_id or nid in _down(sim):
-            continue
-        npos = node_pos.get(nid)
-        if npos:
-            p.drawLine(seq_pos, npos)

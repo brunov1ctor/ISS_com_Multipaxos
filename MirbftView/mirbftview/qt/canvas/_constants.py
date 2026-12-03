@@ -5,9 +5,7 @@ from mirbftview.qt.simulation import MsgType
 
 MSG_COLORS = {
     MsgType.CLIENT_REQUEST: "#F97316",
-    MsgType.GSN_REQUEST:    "#FACC15",
-    MsgType.GSN_RESPONSE:   "#FACC15",
-    MsgType.META_STREAM:    "#A855F7",
+    MsgType.SN_POS:         "#A855F7",
     MsgType.PREPARE:        C["phase_prepare"],
     MsgType.PROMISE:        C["phase_promise"],
     MsgType.ACCEPT:         C["phase_accept"],

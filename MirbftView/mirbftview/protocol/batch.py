@@ -20,7 +20,6 @@ class PendingRequest:
     client_sn: int
     payload_hash: str
     is_cross_group: bool = False
-    gsn: int = 0
     touched_groups: list[int] = field(default_factory=list)
 
 
