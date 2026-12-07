@@ -197,17 +197,14 @@ def try_cut(st, inst):
     elif singles >= size:
         reason = f"batch cheio ({singles}/{size})"
     elif inst._wait_elapsed >= st.batch_timeout_ticks:
-        if singles:
-            reason = f"timeout de {st.batch_timeout_ticks / TICKS_PER_SEC:.0f}s: corta o que houver"
-        else:
-            inst._wait_elapsed = 0.0   # timeout sem nada nos buckets: volta a esperar
-    # Ordem global: grupo ocioso cujo SN segura a entrega de um nó corta lote vazio já.
-    nop = False
-    if not reason and not singles and not cross:
-        quem = node_log.waiting_on(st, gid, inst.sn)
-        if quem is not None:
-            reason = f"lote vazio: Node {quem} espera o SN {inst.sn} de G{gid}"
-            nop = True
+        t = st.batch_timeout_ticks / TICKS_PER_SEC
+        reason = (f"timeout de {t:.0f}s: corta o que houver" if singles
+                  else f"timeout de {t:.0f}s sem pedidos: lote vazio")
+    elif node_log.behind(st, inst.leader, gid):
+        # Behind (sndeliver.go): o grupo ficou mais de uma janela atrás de outro grupo do
+        # líder e segura a entrega por SN; CutBatch com espera 0.
+        reason = f"G{gid} atrasado em relação aos outros grupos do Node {inst.leader}: corta já"
+    nop = bool(reason) and not singles and not cross
     if not reason:
         st.messages = []   # waitForRequests: a instância só espera (contador no painel de SNs)
         return False
@@ -400,7 +397,7 @@ def phase_bucket_assign(st: SimState):
     st.phase = Phase.BUCKET_ASSIGN
     st.log_event(Phase.BUCKET_ASSIGN, "Bucket Assignment",
                  f"{label} -> " + ", ".join(f"G{g}:B{bucket_of[g]}" for g in dest_groups) + "\n"
-                 f"  b = grupo + nGrupos*((clienteId + clienteSn) mod nBucketsDoGrupo)\n"
+                 f"  b = posicao do grupo + nGrupos*((clienteId + clienteSn) mod nBucketsDoGrupo)\n"
                  f"  Cada membro coloca a copia no SEU bucket ao receber a mensagem\n"
                  + (f"  Instancia atual de G{req.group_id}: SN={inst.sn} lider Node {inst.leader}\n"
                     if inst else ""),
@@ -409,10 +406,10 @@ def phase_bucket_assign(st: SimState):
         f"🪣 O pedido entra nos buckets\n\n"
         f"O proxy (Node {src}) envia a cópia a TODOS os membros do\n"
         f"grupo G{req.group_id}: {group.members}\n"
-        f"(sendToGroup/GsnReqForward). Cada um faz AddDirectToBucket\n"
+        f"(sendToGroup/GroupForward). Cada um faz AddDirectToBucket\n"
         f"no SEU bucket local quando a mensagem chega.\n\n"
         f"─── Qual bucket? ───\n"
-        f"b = grupo + nGrupos × ((clienteId + clienteSn) mod nB)\n"
+        f"b = posição do grupo + nGrupos × ((clienteId + clienteSn) mod nB)\n"
         f"= G{req.group_id} → B{bucket_of[req.group_id]}\n\n"
         f"Depois disso o pedido só ESPERA no bucket. Quem o leva para\n"
         f"um batch é o líder da instância do grupo, quando ela estiver\n"
@@ -437,7 +434,7 @@ def phase_bucket_assign(st: SimState):
             st.messages.append(Message(
                 MsgType.CLIENT_REQUEST, src, nid,
                 label=f"FWD G{gid} h={req.payload_hash[:6]}",
-                detail=f"GsnReqForward group=G{gid}",
+                detail=f"GroupForward group=G{gid}",
                 on_arrive=(lambda st_, n=nid, bb=b, l=label, m=meta: bucket_add(st_, n, bb, l, m)),
             ))
     if not st.messages:
@@ -626,14 +623,9 @@ def phase_commit(st: SimState):
 
 
 def _apply_committed_payload(st: SimState, group_id: int, payload: str):
-    """Aplica um payload JÁ COMMITADO (APIPUT/APIDELETE/APITRANSFER) no GroupState.data do grupo
-    que está aplicando -- espelha orderer/statemachine.go:ApplyBatch/applyEntryInOrder, chamado
-    só daqui (depois do commit), nunca antes. APIGET não muda nada (só leitura, sem efeito no
-    mapa). Formato do payload aqui é o que _api_payload_and_groups (tick.py) gera -- mais simples
-    que o Go real (sem base64 no valor), porque aqui é só pra round-trip dentro do próprio
-    simulador. Devolve um "resultado" pra guardar em Message.api_snapshot (ver
-    phase_commit_notify) -- só o APIDELETE usa isso de verdade (precisa saber se a chave existia
-    ANTES de apagar; depois de apagada não dá mais pra saber lendo o mapa). None pros outros."""
+    """Aplica um payload entregue no estado do grupo (ApplyBatch no Go), chamado na entrega
+    em ordem de SN (node_log._delivered). Devolve o resultado para a resposta: se a chave
+    existia (APIDELETE) ou o valor lido (APIGET)."""
     parts = payload.split(maxsplit=2)
     if not parts:
         return None
@@ -666,13 +658,14 @@ def _apply_committed_payload(st: SimState, group_id: int, payload: str):
                 except ValueError:
                     bal = 0
                 kv[tkey] = str(bal + amount)
-    # APIGET: nada a fazer -- leitura pura.
+    elif verb == "APIGET" and len(parts) == 2:
+        return kv.get(parts[1])   # valor lido na entrega (None = não existe)
     return None
 
 
 def phase_commit_notify(st: SimState):
-    """COMMIT_NOTIFY — o líder avisa o proxy de cada pedido do batch; o proxy responde ao
-    cliente na PRIMEIRA confirmação (LoadAndDelete em proxyPending)."""
+    """Depois do COMMIT: o lote entra no log de cada membro. Aplicar e responder ao cliente só
+    acontecem quando o nó entrega o SN na ordem linear (node_log._drain), como no Go."""
     req = st.current_request
     leader = req.leader
     members = list(req.members)
@@ -680,23 +673,7 @@ def phase_commit_notify(st: SimState):
     if members:
         st.committed += 1
         st.group_commit_count[req.group_id] = st.group_commit_count.get(req.group_id, 0) + 1
-        for m in members:
-            payload = m.get("payload") or ""
-            if payload.startswith("API"):
-                # Guarda o resultado no PRÓPRIO dict do membro (mutado in-place -- é o mesmo
-                # objeto referenciado por req.members) pra chegar até Message.api_snapshot lá
-                # embaixo, quando a mensagem de resposta é criada. Só importa de verdade pro
-                # APIDELETE (ver _apply_committed_payload).
-                m["_api_result"] = _apply_committed_payload(st, req.group_id, payload)
 
-    answered = []      # pedidos que ESTA instância respondeu
-    for m in members:
-        first = st.proxy.notify_commit(m["client_id"], m["client_sn"]) is not None
-        if first:
-            answered.append(m)
-            st.pending_info.pop((m["client_id"], m["client_sn"]), None)
-
-    first_cross = next((m for m in members if m.get("cross")), None)
     st.commit_history.append({
         "sn": req.sn,
         "leader": leader,
@@ -713,54 +690,20 @@ def phase_commit_notify(st: SimState):
         st.commit_history = st.commit_history[-400:]
 
     st.phase = Phase.COMMIT_NOTIFY
-    names = {m["label"]: (st.clients[m["client_id"]].name if m["client_id"] < len(st.clients)
-                          else f"Client {m['client_id']}") for m in members}
-    st.log_event(Phase.COMMIT_NOTIFY, "COMMIT_NOTIFY",
-                 f"G{req.group_id} SN={req.sn}: lider Node {leader} avisa os proxies\n"
-                 f"{len(members)} pedido(s): {', '.join(m['label'] for m in members) or '(NOP)'}\n"
-                 f"Respondidos agora: {len(answered)} | ja respondidos por outro grupo: "
-                 f"{len(members) - len(answered)}",
+    st.log_event(Phase.COMMIT_NOTIFY, "Decidido -> log",
+                 f"G{req.group_id} SN={req.sn}: {len(members)} pedido(s) "
+                 f"({', '.join(m['label'] for m in members) or 'NOP'}) entram no log dos membros.\n"
+                 f"A resposta sai quando o lider entregar o SN na ordem.",
                  "green")
     st.info_text = (
-        f"📬 COMMIT_NOTIFY — proxies respondem aos clientes\n\n"
-        f"No código real (NotifyProxy), só o LÍDER do SN avisa,\n"
-        f"UMA mensagem COMMIT_NOTIFY_BATCH com todos os pedidos do\n"
-        f"batch. O proxy de cada pedido chama RespondToClient na\n"
-        f"primeira confirmação (num cross-group, o outro grupo\n"
-        f"chega depois e não gera 2ª resposta).\n\n"
-        f"Batch de G{req.group_id} SN={req.sn}: {len(members)} pedido(s)\n"
-        f"respondidos agora: {len(answered)}"
+        "📬 Decidido — entra no log\n\n"
+        f"Cada membro guarda o lote de G{req.group_id} SN={req.sn} e entrega\n"
+        "os SNs dos seus grupos em ordem crescente. So na entrega\n"
+        "o pedido e aplicado e o lider do SN avisa o proxy\n"
+        "(COMMIT_NOTIFY_BATCH), que responde ao cliente.\n"
+        "Na cross-op, vale a primeira entrega."
     )
-
-    # Uma NOTIFY_BATCH por proxy; as respostas ao cliente voam depois que ela chega.
-    by_proxy = {}
-    for m in members:
-        by_proxy.setdefault(m["proxy"], []).append(m)
     st.messages = []
-    for proxy, ms in by_proxy.items():
-        responses = [Message(
-            MsgType.COMMIT_NOTIFY, proxy, m["client_id"],
-            from_is_client=False, to_is_client=True,
-            label=f"RESPONSE {m['label']} sn={req.sn}",
-            detail=f"sn={req.sn} committed",
-            sn=req.sn, batch_digest=req.batch_digest,
-            color=m.get("color", ""),
-            # payload/grupo DESTE pedido específico (não da instância/batch inteiro) -- ver
-            # Message.api_snapshot em protocol/types.py. "result" só vem preenchido pro
-            # APIDELETE (ver _apply_committed_payload/comentário logo acima, no laço do apply).
-            api_snapshot={"group_id": req.group_id, "payload": m.get("payload") or "",
-                          "result": m.get("_api_result")},
-        ) for m in ms if m in answered]
-        if proxy == leader:
-            st.messages.extend(responses)
-        else:
-            st.messages.append(Message(
-                MsgType.COMMIT_NOTIFY, leader, proxy,
-                label=f"NOTIFY_BATCH n={len(ms)} sn={req.sn}",
-                detail="COMMIT_NOTIFY_BATCH orderSn=%d (%s)" % (req.sn, ", ".join(m["label"] for m in ms)),
-                sn=req.sn, batch_digest=req.batch_digest,
-                then=(responses or None),
-            ))
 
 
 def phase_checkpoint(st: SimState):

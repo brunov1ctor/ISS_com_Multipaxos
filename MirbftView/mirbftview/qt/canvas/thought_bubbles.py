@@ -76,12 +76,13 @@ def _bucket_formula_text(em, cid, sn, gid) -> str:
     b = em.get_request_bucket(cid, sn, gid)
     k = len(em.buckets_of_group(gid))
     ng = em.bucket_stride
+    pos = em._data_group_index.get(gid, 0)
     return (
         f"AddDirectToBucket()  G{gid}\n"
-        "b = g + nG*((cliente + sn) mod nB)\n"
-        f"g={gid}  nG={ng} (com G0)  nB={k}\n"
-        f"b = {gid} + {ng}*(({cid} + {sn}) mod {k})\n"
-        f"b = {gid} + {ng}*{(cid + sn) % k} = B{b}"
+        "b = p + nG*((cliente + sn) mod nB)\n"
+        f"p={pos} (posicao de G{gid})  nG={ng}  nB={k}\n"
+        f"b = {pos} + {ng}*(({cid} + {sn}) mod {k})\n"
+        f"b = {pos} + {ng}*{(cid + sn) % k} = B{b}"
     )
 
 

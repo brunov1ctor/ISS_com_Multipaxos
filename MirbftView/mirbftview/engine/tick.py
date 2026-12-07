@@ -147,11 +147,14 @@ def tick(st: SimState):
         if req in st.active_requests:
             st.active_requests.remove(req)
         if req.kind == "instance" and not getattr(req, "_successor", False):
-            _open_successor(st, req)      # não passou pelo NOTIFY: abre a seguinte agora
+            req._successor = True
+            _fill_window(st, req.group_id)   # não passou pelo NOTIFY: abre as seguintes agora
             new_messages.extend(st.extra_messages)
             st.extra_messages = []
 
     new_messages.extend(node_log.step(st))
+    new_messages.extend(st.extra_messages)   # respostas de entregas disparadas na chegada (SN_POS, COMMIT)
+    st.extra_messages = []
     _spawn_requests(st, new_messages)
     st.messages = new_messages
     _update_global_phase(st)
@@ -165,19 +168,14 @@ def _advance_batch_timers(st: SimState):
     last = getattr(st, "_last_wall", None)
     st._last_wall = now
     dt = 0.0 if last is None else min(now - last, 0.5)
-    for inst in st.instances.values():
+    # Todas as instâncias da janela que esperam pedidos. Com o bucket vazio o relógio também
+    # corre: no timeout o Go corta um lote vazio (CutBatch devolve vazio e o líder o propõe).
+    for inst in [r for r in st.active_requests if r.kind == "instance"]:
         if not (inst.phase == Phase.BATCH_CUT and getattr(inst, "_waiting", False)):
             continue
         singles, cross = phases._queued(st, inst.leader, st.epoch_mgr.buckets_of_group(inst.group_id))
         inst._wait_queued = singles + cross
         inst._wait_limit = st.batch_timeout_ticks
-        if inst._wait_queued == 0:
-            # Bucket vazio: não tem pedido nenhum esperando, então não tem cronômetro de
-            # verdade rodando -- fica zerado (e o painel nem desenha, ver buckets_panel.py)
-            # em vez de ficar contando e resetando pra sempre sem nunca cortar nada (ver
-            # try_cut: com singles=0 ele só zera _wait_elapsed e volta a esperar).
-            inst._wait_elapsed = 0.0
-            continue
         inst._wait_elapsed += dt * st.speed * phases.TICKS_PER_SEC
         inst._wait_size = st.batch_size
 
@@ -210,24 +208,20 @@ def _spawn_batch(st: SimState):
         return
     from mirbftview.qt.canvas._constants import MSG_COLOR_POOL  # noqa: F401 (cores das instâncias)
 
-    msgs: list[Message] = []
+    st.messages = []
     for g in [g for g in st.groups if g.id != 0]:
-        inst = phases.new_instance(st, g.id)
-        st.current_request = inst
-        phases.phase_prepare(st)
-        _tag_messages(st, inst)
-        msgs.extend(st.messages)
-        st.messages = []
-    st.messages = msgs
+        _fill_window(st, g.id)
+    st.messages, st.extra_messages = st.extra_messages, []
     st.phase = Phase.PREPARE
     if st.active_requests:
         st.current_request = st.active_requests[0]
     st.info_text = (
-        "✋ Cada grupo abre a sua 1ª instância de Paxos\n\n"
-        "Uma instância por grupo, uma de cada vez (runSegment):\n"
+        "✋ Cada grupo abre as suas primeiras instâncias de Paxos\n\n"
+        f"Até {st.max_in_flight} SNs por grupo em andamento (MaxInFlightSNs):\n"
         "PREPARE → PROMISE → corte do batch → ACCEPT →\n"
-        "ACCEPTED → COMMIT. Quando fecha, nasce a seguinte (SN +\n"
-        "nGrupos) e refaz PREPARE/PROMISE.\n\n"
+        "ACCEPTED → COMMIT. Quando o SN mais antigo fecha, nasce\n"
+        "o seguinte (SN + nGrupos). Sem pedidos, o timeout corta\n"
+        "um lote vazio.\n\n"
         "Os pedidos dos clientes só começam depois que todos os\n"
         "grupos estiverem preparados."
     )
@@ -325,7 +319,9 @@ def _advance_instance(st: SimState, req: RequestInfo):
                 st.log_event(Phase.VIEW_CHANGE, f"G{req.group_id} PARADO",
                              f"O lider Node {req.leader} caiu. No codigo Go so o lider propoe,\n"
                              f"retransmite ou desiste (GIVE-UP), e os grupos de dados nao\n"
-                             f"trocam de lider: o G{req.group_id} para de ordenar. Os outros grupos seguem.",
+                             f"trocam de lider: o G{req.group_id} para de ordenar.\n"
+                             f"Os nos do G{req.group_id} param de entregar todos os seus grupos\n"
+                             f"(entrega linear); os outros grupos seguem decidindo.",
                              "red")
             return
 
@@ -394,20 +390,30 @@ def _advance_instance(st: SimState, req: RequestInfo):
     # com a notificação/resposta ao cliente, e não depois dela. Com líder diferente
     # (Simple), o PREPARE sai do NOVO líder.
     if next_phase == Phase.COMMIT_NOTIFY:
-        _open_successor(st, req)
+        req._successor = True
+        _fill_window(st, req.group_id)
 
 
-def _open_successor(st: SimState, req: RequestInfo):
-    """Cria a instância seguinte do grupo (SN + nGrupos) e envia o PREPARE dela. As mensagens
-    vão para `st.extra_messages` para não atropelar as do item que está sendo avançado."""
-    req._successor = True
+_DECIDED = (Phase.COMMIT_NOTIFY, Phase.CHECKPOINT, Phase.DONE)
+
+
+def _fill_window(st: SimState, gid: int):
+    """runSegment: até MaxInFlightSNs SNs do grupo em andamento, contados a partir do menor SN
+    ainda sem decisão. Cada instância nova envia o seu PREPARE; as mensagens vão para
+    `st.extra_messages` para não atropelar as do item que está sendo avançado."""
+    stride = st.epoch_mgr.sn_stride
+    abertas = [r.sn for r in st.active_requests
+               if r.kind == "instance" and r.group_id == gid and r.phase not in _DECIDED]
+    base = min(abertas) if abertas else st.epoch_mgr.next_sn_for(gid)
+    limite = base + max(int(st.max_in_flight), 1) * stride
     saved_current, saved_msgs = st.current_request, st.messages
-    nxt = phases.new_instance(st, req.group_id)
-    st.current_request = nxt
-    st.messages = []
-    phases.phase_prepare(st)
-    _tag_messages(st, nxt)
-    st.extra_messages.extend(st.messages)
+    while st.epoch_mgr.next_sn_for(gid) < limite:
+        nxt = phases.new_instance(st, gid)
+        st.current_request = nxt
+        st.messages = []
+        phases.phase_prepare(st)
+        _tag_messages(st, nxt)
+        st.extra_messages.extend(st.messages)
     st.messages = saved_msgs
     st.current_request = saved_current
 
@@ -601,16 +607,9 @@ def simulate_ls_output(st: SimState) -> list[str]:
 
 
 def simulate_api_response(st: SimState, group_id: int, payload: str, result=None) -> list[str] | None:
-    """O que "orderingclient put/get/delete/transfer" REALMENTE imprimiria como resposta, pra
-    essa requisição -- usado só pra enriquecer o popup de inspeção da mensagem COMMIT_NOTIFY
-    (ver network_canvas.py:_msg_detail_lines), no lugar do "COMMITTED" genérico que não diz nada
-    do resultado de verdade. A aplicação em si já aconteceu antes (phase_commit_notify chama
-    _apply_committed_payload no momento do commit, bem antes dessa mensagem de resposta existir
-    e poder ser inspecionada) -- isto aqui só LÊ o que já foi gravado, não aplica nada de novo.
-    `result`: pro APIDELETE, o "existia antes de apagar" já calculado na hora do apply (ver
-    Message.api_snapshot/phase_commit_notify) -- depois de apagado não dá mais pra saber lendo
-    o mapa (a chave já não está lá de jeito nenhum, existindo ou não antes). Devolve None se o
-    payload não é um comando da API (tráfego normal do benchmark, GET/TX)."""
+    """Texto que o orderingclient imprimiria para a resposta (popup da COMMIT_NOTIFY).
+    `result` é o que _apply_committed_payload devolveu na entrega: valor lido no APIGET,
+    "existia" no APIDELETE. None se o payload não é da API."""
     parts = payload.split(maxsplit=2) if payload else []
     if not parts or not parts[0].startswith("API"):
         return None
@@ -620,6 +619,8 @@ def simulate_api_response(st: SimState, group_id: int, payload: str, result=None
         return [f'OK -- gravou {parts[1]!r} = {parts[2]!r} no G{group_id}']
     if verb == "APIGET" and len(parts) == 2:
         key = parts[1]
+        if result is not None:
+            return [f'found=true value="{result}"']
         if key in kv:
             return [f'found=true value="{kv[key]}"']
         return ['found=false value=""']
@@ -877,7 +878,8 @@ def _touches_down(st: SimState, m) -> bool:
 
 def _trigger_node_failure(st: SimState, req: RequestInfo):
     """Cenário "Falha de nó": o líder desta instância cai DE VEZ (crash-stop). Como no Go, o
-    grupo não troca de líder e para (ver _advance_instance); os outros grupos seguem."""
+    grupo não troca de líder e para (ver _advance_instance). Pela entrega linear, os membros
+    dele param de entregar todos os seus grupos."""
     from mirbftview.engine.failure import kill_node
     old_leader = req.leader
     kill_node(st, old_leader, f"Cenario 'Falha de no': lider de G{req.group_id} caiu antes do ACCEPT")

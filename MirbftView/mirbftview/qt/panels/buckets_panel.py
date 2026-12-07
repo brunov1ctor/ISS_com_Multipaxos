@@ -139,8 +139,9 @@ class BucketsPanel(QWidget):
 
     def _grid_shape(self):
         em = self.sim.epoch_mgr
-        rows = em.bucket_stride
-        cols = max(len(em.buckets_of_group(0)), 1)  # o slot 0 é o que tem mais buckets
+        ids = em.data_group_ids()
+        rows = len(ids)
+        cols = max(len(em.buckets_of_group(ids[0])) if ids else 1, 1)  # a 1ª posição tem mais buckets
         return rows, cols
 
     def minimumSizeHint(self):
@@ -172,7 +173,7 @@ class BucketsPanel(QWidget):
         p.setPen(QColor(C["text3"]))
         p.setFont(QFont("Segoe UI", 7))
         p.drawText(QRectF(10, h - 16, w - 20, 14), Qt.AlignLeft,
-                   "Linha = grupo dono | b = grupo + nGrupos*((cliente+sn) mod buckets do grupo)")
+                   "Linha = grupo dono | b = posicao do grupo + nGrupos*((cliente+sn) mod buckets do grupo)")
 
         em = self.sim.epoch_mgr
         rows, cols = self._grid_shape()
@@ -185,8 +186,8 @@ class BucketsPanel(QWidget):
 
         self._bucket_rects = [QRectF() for _ in range(num)]
         bubbles = []
-        for g in range(rows):
-            y = top_y + g * (ch + gap)
+        for row, g in enumerate(em.data_group_ids()):
+            y = top_y + row * (ch + gap)
             gcolor = QColor(GROUP_COLORS[g % len(GROUP_COLORS)])
 
             p.setPen(gcolor)
@@ -479,9 +480,7 @@ class BucketsPanel(QWidget):
         member = 0 < owner < len(sim.groups) and nid in sim.groups[owner].members
 
         lines = [f"Bucket {bid} no {node.name if node else nid} - dono: G{owner}"]
-        if owner == 0:
-            lines.append("Slot 0 sem uso: a numeracao dos buckets conta o grupo 0, mas nenhum pedido vai para ele.")
-        elif not member:
+        if not member:
             lines.append(f"Este no NAO pertence ao G{owner}: tem o bucket na memoria, mas nunca")
             lines.append("recebe pedidos dele (o proxy so envia aos membros do grupo).")
         lines += [
@@ -494,8 +493,8 @@ class BucketsPanel(QWidget):
             "igual em todos e o log decidido pelo Paxos.",
             "",
             "Formula real (GetBucketNr):",
-            "  b = grupo + nGrupos * ((clienteId + clienteSn) mod nBucketsDoGrupo)",
-            f"  b = {owner} + {ng} * ((clienteId + clienteSn) mod {len(mine)})",
+            "  b = posicao do grupo + nGrupos * ((clienteId + clienteSn) mod nBucketsDoGrupo)",
+            f"  b = {em._data_group_index.get(owner, 0)} + {ng} * ((clienteId + clienteSn) mod {len(mine)})",
             "",
             "Fila (na ordem de chegada a este no):",
         ]

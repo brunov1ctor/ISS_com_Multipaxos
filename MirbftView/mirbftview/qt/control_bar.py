@@ -144,8 +144,12 @@ class ControlBar(QWidget):
             ("node_failure", "Falha de no",
              "No 2o lote proposto, o lider da instancia cai DE VEZ antes do\n"
              "ACCEPT (some da tela). Como no codigo Go, os grupos de dados\n"
-             "nao trocam de lider: o grupo dele para de ordenar e os outros\n"
-             "grupos seguem. Queda de seguidor nao para o grupo."),
+             "nao trocam de lider e ninguem preenche o SN dele: o grupo\n"
+             "para de ordenar. Como cada no entrega os SNs dos seus grupos\n"
+             "em ordem, todo no desse grupo para de entregar (e de responder)\n"
+             "TODOS os seus grupos. Os outros grupos seguem decidindo, mas\n"
+             "so os nos fora do grupo parado seguem entregando.\n"
+             "Queda de seguidor nao para o grupo."),
             ("cross_group", "Forcar cross-group",
              "Forca toda nova requisicao a ser cross-group (tocar 2 grupos\n"
              "distintos), em vez de sortear aleatoriamente pela taxa\n"

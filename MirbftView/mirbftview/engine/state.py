@@ -56,6 +56,7 @@ class SimState:
         # leaderPolicies do generate-local-config.sh: sob "Single", SetMembers fixa o
         # líder em members[0] para todo SN do grupo; sob "Simple", members[sn % n].
         self.leader_policy = "Single"
+        self.max_in_flight = 2   # MaxInFlightSNs: SNs em andamento por grupo
         self.view_change_timeout = 3750  # 60000ms / 16ms per tick ≈ 3750
 
     def _init_counters(self):
@@ -132,6 +133,7 @@ class SimState:
         self.max_pending: int = 14
         # pedidos sem resposta ainda: (client_id, client_sn) -> {"proxy", "color", "name"}
         self.pending_info: dict = {}
+        self.kv_applied: dict = {}   # (pedido, grupo) -> resultado, aplicado uma vez
         self.spawn_counter: int = 0
         # Mensagens de instâncias que nasceram durante a rodada (PREPARE do sucessor), a serem
         # somadas às da rodada sem atropelar as mensagens do item que está sendo avançado.
