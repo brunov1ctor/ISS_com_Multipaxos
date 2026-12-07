@@ -107,8 +107,7 @@ func (r *Responder) Start(wg *sync.WaitGroup) {
 		}
 
 		// CSMR: In multicast mode, the proxy handles responses via COMMIT_NOTIFY.
-		// The Responder only responds for group 0 system messages
-		// or when isMemberFunc is nil (non-multicast mode like PBFT/Raft).
+		// The Responder only responds when isMemberFunc is nil (non-multicast mode like PBFT/Raft).
 		if r.isMemberFunc != nil {
 			// Multicast mode: skip responding here — NotifyProxy handles it
 			fmt.Printf("[RESPONDER][CSMR-SKIP] sn=%d nreq=%d (proxy handles via COMMIT_NOTIFY)\n", e.Sn, len(e.Batch.Requests))

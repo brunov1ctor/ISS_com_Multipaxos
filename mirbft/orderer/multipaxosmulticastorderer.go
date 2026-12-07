@@ -3,6 +3,7 @@
 package orderer
 
 import (
+	"bufio"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -36,6 +37,9 @@ type MultiPaxosMulticastOrderer struct {
 	proxyPending   sync.Map // key: "clientId:clientSn" -> int32 (proxyNodeID)
 	// Entrega por SN dos grupos deste nó (sndeliver.go).
 	snd *SNDeliverer
+	// Ordem de entrega para verificação (OrderLogFile).
+	orderLog   *bufio.Writer
+	orderLogMu sync.Mutex
 }
 
 // deliverGroup aplica as requisições entregues e notifica o proxy, na ordem final.
@@ -75,16 +79,22 @@ func (o *MultiPaxosMulticastOrderer) Init(mngr manager.Manager) {
 	firstSN := map[uint32]int32{}
 	var stride int32
 	for _, gid := range o.am.GetDefinedGroups() {
-		if gid == 0 || !o.am.IsMember(gid, membership.OwnID) {
+		if !o.am.IsMember(gid, membership.OwnID) {
 			continue
 		}
-		idx, total := o.am.GetDataGroupIndex(gid)
+		idx, total := o.am.GroupIndex(gid)
 		firstSN[gid], stride = idx, total
 	}
+	if path := config.Config.OrderLogFile; path != "" {
+		if f, err := os.Create(path); err == nil {
+			o.orderLog = bufio.NewWriter(f)
+		} else {
+			logger.Error().Err(err).Str("path", path).Msg("OrderLogFile")
+		}
+	}
 	o.snd = NewSNDeliverer(firstSN, stride, o.sendSNPos, o.sendToGroupCopy, o.deliverSN)
-	// Um orderer por grupo de dados (o grupo 0 é o pseudo-grupo "todos os nós" do broadcast)
+	// Um orderer por grupo
 	for _, gid := range o.am.GetDefinedGroups() {
-		if gid == 0 { continue }
 		ord := &MultiPaxosOrderer{am: o.am, ownedGroupID: gid, skipHandlerRegistration: true}
 		ord.segmentChan = make(chan manager.Segment, 64)
 		ord.Init(mngr)
@@ -94,6 +104,7 @@ func (o *MultiPaxosMulticastOrderer) Init(mngr manager.Manager) {
 	// Setup handlers
 	messenger.OrdererMsgHandler = o.HandleMessage
 	request.SetGroupMembersGetter(o.GetGroupMembers)
+	request.SetGroupList(o.am.GetDefinedGroups)
 	request.SetRequestPreprocessor(o.PreprocessRequest)
 }
 
@@ -108,9 +119,8 @@ func (o *MultiPaxosMulticastOrderer) Start(wg *sync.WaitGroup) {
 	for gid, ord := range o.groupOrderers {
 		members := o.am.GetGroupMembers(gid)
 		if members == nil { continue }
-		// firstSN usa o índice denso 0-based do grupo (não o gid literal), pro mesmo motivo de
-		// runSegment: o grupo 0 (todos os nós) não entra no stride.
-		firstSN, _ := o.am.GetDataGroupIndex(gid)
+		// firstSN = posição do grupo na lista (GroupIndex), como em runSegment.
+		firstSN, _ := o.am.GroupIndex(gid)
 		if firstSN < 0 { firstSN = 0 }
 		ord.getOrCreateInstance(firstSN, gid, initialSeg, members)
 		ord.RunSegmentDirect(initialSeg)
@@ -133,8 +143,8 @@ func (o *MultiPaxosMulticastOrderer) Start(wg *sync.WaitGroup) {
 }
 
 func (o *MultiPaxosMulticastOrderer) HandleMessage(pm *pb.ProtocolMessage) {
-	if gsnForward := pm.GetGsnReqForward(); gsnForward != nil {
-		payload := string(gsnForward.Req.Payload)
+	if groupFwd := pm.GetGroupForward(); groupFwd != nil {
+		payload := string(groupFwd.Req.Payload)
 		// CSMR Output Processing: COMMIT_NOTIFY_BATCH from group replica back to proxy. Cada
 		// entrada é "clientId,clientSn" (legado, nunca mudou) ou, pra requisições da API de
 		// cliente (ver orderer/statemachine.go), "clientId,clientSn,valorBase64,found,erroBase64"
@@ -182,7 +192,7 @@ func (o *MultiPaxosMulticastOrderer) HandleMessage(pm *pb.ProtocolMessage) {
 			return // mensagem de sistema desconhecida: nunca vai para o bucket
 		}
 		// Inject into bucket (data requests)
-		req := gsnForward.Req
+		req := groupFwd.Req
 		if req != nil && req.GetRequestId() != nil {
 			if o.am.IsMember(req.GroupId, membership.OwnID) {
 				// All forwarded requests bypass Buffer/watermark
@@ -242,7 +252,7 @@ func (o *MultiPaxosMulticastOrderer) sendToGroup(req *pb.ClientRequest, groupID 
 	for _, nodeID := range members {
 		if nodeID == membership.OwnID { continue }
 		messenger.EnqueueMsg(&pb.ProtocolMessage{SenderId: membership.OwnID, Sn: -1,
-			Msg: &pb.ProtocolMessage_GsnReqForward{GsnReqForward: &pb.GSNReqForward{Req: req}}}, nodeID)
+			Msg: &pb.ProtocolMessage_GroupForward{GroupForward: &pb.GroupForward{Req: req}}}, nodeID)
 	}
 }
 
@@ -268,7 +278,7 @@ func (o *MultiPaxosMulticastOrderer) sendSNPos(p snPosMsg) {
 			}
 			sent[n] = true
 			messenger.EnqueuePriorityMsg(&pb.ProtocolMessage{SenderId: membership.OwnID, Sn: -1,
-				Msg: &pb.ProtocolMessage_GsnReqForward{GsnReqForward: &pb.GSNReqForward{Req: &pb.ClientRequest{
+				Msg: &pb.ProtocolMessage_GroupForward{GroupForward: &pb.GroupForward{Req: &pb.ClientRequest{
 					RequestId: &pb.RequestID{ClientId: membership.OwnID}, Payload: payload}}}}, n)
 		}
 	}
@@ -298,6 +308,16 @@ func (o *MultiPaxosMulticastOrderer) deliverFromLog(firstSN map[uint32]int32, st
 
 // deliverSN aplica as entregas da ordem global, juntando as consecutivas do mesmo grupo.
 func (o *MultiPaxosMulticastOrderer) deliverSN(items []snItem) {
+	if o.orderLog != nil {
+		o.orderLogMu.Lock()
+		for _, it := range items {
+			if id := it.req.GetRequestId(); id != nil {
+				fmt.Fprintf(o.orderLog, "%d:%d\n", id.ClientId, id.ClientSn)
+			}
+		}
+		o.orderLog.Flush()
+		o.orderLogMu.Unlock()
+	}
 	for i := 0; i < len(items); {
 		j := i
 		var run []deliveredReq
@@ -404,7 +424,7 @@ func (o *MultiPaxosMulticastOrderer) NotifyProxy(batch *pb.Batch, sn int32, resu
 			if nodeID == membership.OwnID { continue }
 			messenger.EnqueueMsg(&pb.ProtocolMessage{
 				SenderId: membership.OwnID, Sn: sn,
-				Msg: &pb.ProtocolMessage_GsnReqForward{GsnReqForward: &pb.GSNReqForward{
+				Msg: &pb.ProtocolMessage_GroupForward{GroupForward: &pb.GroupForward{
 					Req: &pb.ClientRequest{
 						RequestId: &pb.RequestID{ClientId: membership.OwnID, ClientSn: sn},
 						Payload:   []byte(notifyPayload),
@@ -497,7 +517,7 @@ func (o *MultiPaxosMulticastOrderer) PreprocessRequest(req *pb.ClientRequest) bo
 	// Já foi preprocessada antes NESTE MESMO nó (registrado em proxyPending) — evita
 	// redespachar/registrar proxy de novo se a mesma requisição passar por aqui outra vez.
 	// NÃO cobre reencaminhamento remoto: isso é tratado inteiramente em HandleMessage/
-	// GsnReqForward (AddDirectToBucket direto), que nunca chama PreprocessRequest — confirmado
+	// GroupForward (AddDirectToBucket direto), que nunca chama PreprocessRequest — confirmado
 	// lendo o código. Por isso o caso single-group precisa checar proxyPending de verdade, em
 	// vez de inferir "já processada" só pela forma de GroupId/TouchedGroups: um cliente que já
 	// define o grupo sozinho (overload <grupo>, ou Put/Get/Delete com grupo explícito) chega
@@ -525,7 +545,7 @@ func (o *MultiPaxosMulticastOrderer) PreprocessRequest(req *pb.ClientRequest) bo
 	if len(req.TouchedGroups) > 0 {
 		defined := o.am.GetDefinedGroups()
 		for _, g := range req.TouchedGroups {
-			if g == 0 || !containsUint32(defined, g) {
+			if !containsUint32(defined, g) {
 				logger.Error().Uint32("groupId", g).Int32("clientId", req.RequestId.ClientId).
 					Msg("PreprocessRequest: rejeitando grupo nao definido escolhido pelo cliente")
 				return true
@@ -542,10 +562,6 @@ func (o *MultiPaxosMulticastOrderer) PreprocessRequest(req *pb.ClientRequest) bo
 		req.TouchedGroups = request.ReplicaMapper(req.Payload)
 		sort.Slice(req.TouchedGroups, func(i, j int) bool { return req.TouchedGroups[i] < req.TouchedGroups[j] })
 	}
-	// Remove group 0
-	filtered := req.TouchedGroups[:0]
-	for _, g := range req.TouchedGroups { if g != 0 { filtered = append(filtered, g) } }
-	req.TouchedGroups = filtered
 	if len(req.TouchedGroups) == 0 { return true }
 
 	// Single-group: direto ao grupo.

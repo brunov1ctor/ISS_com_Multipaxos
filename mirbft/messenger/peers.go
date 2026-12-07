@@ -139,7 +139,7 @@ func handleMessage(msg *pb.ProtocolMessage, srv pb.Messenger_ListenServer) (fini
 				logger.Error().Err(err).Int32("peerId", msg.SenderId).Msg("Failed to acknowledge bandwidth test message.")
 			}
 		}
-	case *pb.ProtocolMessage_GsnReqForward:
+	case *pb.ProtocolMessage_GroupForward:
 		// Encaminhamentos entre nós (cópias, COMMIT_NOTIFY, SN_POS): vão ao orderer.
 		OrdererMsgHandler(msg)
 	case *pb.ProtocolMessage_Close:

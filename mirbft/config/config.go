@@ -118,9 +118,8 @@ type configuration struct {
 	// client.go pro grupo apontado, em vez de deixar nil (roteamento automático por hash no
 	// servidor). Nunca vem de config.yml -- é setado em memória só pelo comando
 	// "orderingclient api ... overload <grupo> <duração>" (ver apimode.go), antes de chamar
-	// RunBenchmarkClients. Ponteiro (não int com sentinela -1) porque group 0 (todos os nós) não
-	// é um grupo de dados válido pra TouchedGroups, mas ainda assim é um uint32 "normal" -- nil
-	// é o único jeito de dizer "desligado" sem colidir com nenhum ID de grupo real.
+	// RunBenchmarkClients. Ponteiro porque qualquer uint32, inclusive 0, pode ser id de grupo:
+	// nil é o único jeito de dizer "desligado".
 	OverloadGroupOverride *uint32 `yaml:"-"`
 
 	// ApiWorkingSetSize > 0 liga o modo "overload --api": em vez do payload sintético de
@@ -153,6 +152,9 @@ type configuration struct {
 
 	// MultiPaxos: quantos SNs cada grupo (ou o broadcast) mantém em andamento ao mesmo tempo. 0 vira 2.
 	MaxInFlightSNs int `yaml:"MaxInFlightSNs"`
+
+	// MultiPaxosMulticast: se não vazio, grava aqui a ordem de entrega (clientId:clientSn por linha).
+	OrderLogFile string `yaml:"OrderLogFile"`
 
 }
 

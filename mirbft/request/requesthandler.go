@@ -65,8 +65,8 @@ func ForwardRequestToNodes(req *pb.ClientRequest, nodeIDs []int32) {
 			pm := &pb.ProtocolMessage{
 				SenderId: membership.OwnID,
 				Sn:       -1,
-				Msg: &pb.ProtocolMessage_GsnReqForward{
-					GsnReqForward: &pb.GSNReqForward{
+				Msg: &pb.ProtocolMessage_GroupForward{
+					GroupForward: &pb.GroupForward{
 						Req: req,
 					},
 				},

@@ -85,7 +85,7 @@ func Init() {
 	
 	// Valida configuração de buckets para MultiPaxos
 	if groupMembersGetter != nil {
-		numGroups := getNumGroups()
+		numGroups := len(groups())
 		if numGroups > 0 && config.Config.NumBuckets % numGroups != 0 {
 			logger.Warn().
 				Int("numBuckets", config.Config.NumBuckets).
@@ -199,6 +199,38 @@ func SetGroupMembersGetter(fn func(uint32) []int32) {
 	groupMembersGetter = fn
 }
 
+// groupList devolve os grupos em ordem (injetada pelo orderer multicast): a posição de cada grupo
+// nessa lista define os seus buckets e o hash das chaves.
+var groupList func() []uint32
+
+func SetGroupList(fn func() []uint32) { groupList = fn }
+
+func groups() []uint32 {
+	if groupList == nil {
+		return nil
+	}
+	return groupList()
+}
+
+// groupIndex: posição de g na lista de grupos e o total.
+func groupIndex(g uint32) (int, int) {
+	gs := groups()
+	for i, x := range gs {
+		if x == g {
+			return i, len(gs)
+		}
+	}
+	return -1, len(gs)
+}
+
+// firstGroup: grupo usado quando o payload não diz a chave.
+func firstGroup() uint32 {
+	if gs := groups(); len(gs) > 0 {
+		return gs[0]
+	}
+	return 1
+}
+
 // SetRequestPreprocessor configura preprocessor customizado
 func SetRequestPreprocessor(fn func(*pb.ClientRequest) bool) {
 	requestPreprocessor = fn
@@ -254,23 +286,23 @@ func AddDirectToBucket(reqMsg *pb.ClientRequest) {
 func ReplicaMapper(payload []byte) []uint32 {
 	parts := strings.Fields(string(payload))
 	if len(parts) == 0 {
-		return []uint32{1}
+		return []uint32{firstGroup()}
 	}
 	
 	switch parts[0] {
 	case "GET", "PUT", "DELETE":
 		if len(parts) < 2 {
-			return []uint32{1}
+			return []uint32{firstGroup()}
 		}
 		return []uint32{keyToGroup(parts[1])}
 	case "RANGE":
 		if len(parts) < 3 {
-			return []uint32{1}
+			return []uint32{firstGroup()}
 		}
 		return rangeToGroups(parts[1], parts[2])
 	case "TX":
 		if len(parts) < 2 {
-			return []uint32{1}
+			return []uint32{firstGroup()}
 		}
 		return keysToGroups(strings.Split(parts[1], ","))
 	// Verbos da API de cliente (clientlib, ver request/command.go), só usados quando o
@@ -279,42 +311,35 @@ func ReplicaMapper(payload []byte) []uint32 {
 	// TouchedGroups explícito (ver clientlib.Transfer), nunca depende do hash automático.
 	case "APIPUT", "APIGET", "APIDELETE":
 		if len(parts) < 2 {
-			return []uint32{1}
+			return []uint32{firstGroup()}
 		}
 		return []uint32{keyToGroup(parts[1])}
 	default:
-		return []uint32{1}
+		return []uint32{firstGroup()}
 	}
 }
 
+// keyToGroup: o grupo da chave é o da posição hash(chave) % nGrupos na lista de grupos.
 func keyToGroup(key string) uint32 {
-	if len(key) == 0 {
-		return 1
+	gs := groups()
+	if len(key) == 0 || len(gs) == 0 {
+		return firstGroup()
 	}
-	// Hash-based uniform distribution
-	h := crc32.ChecksumIEEE([]byte(key))
-	
-	// Get number of data groups (excludes group 0)
-	numDataGroups := uint32(getNumDataGroups())
-	if numDataGroups < 1 {
-		numDataGroups = 1
-	}
-	
-	return 1 + (h % numDataGroups) // Returns 1..numDataGroups
+	return gs[crc32.ChecksumIEEE([]byte(key))%uint32(len(gs))]
 }
 
+// rangeToGroups: os grupos entre as posições das duas pontas, na ordem da lista.
 func rangeToGroups(start, end string) []uint32 {
-	gStart := keyToGroup(start)
-	gEnd := keyToGroup(end)
-	if gStart > gEnd {
-		gStart, gEnd = gEnd, gStart
+	gs := groups()
+	a, _ := groupIndex(keyToGroup(start))
+	b, _ := groupIndex(keyToGroup(end))
+	if a < 0 || b < 0 {
+		return []uint32{firstGroup()}
 	}
-	groups := make([]uint32, 0, gEnd-gStart+1)
-	for g := gStart; g <= gEnd; g++ {
-		groups = append(groups, g)
+	if a > b {
+		a, b = b, a
 	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i] < groups[j] })
-	return groups
+	return append([]uint32{}, gs[a:b+1]...)
 }
 
 func keysToGroups(keys []string) []uint32 {
@@ -335,28 +360,6 @@ func GetGroupMembersGetter() func(uint32) []int32 {
 	return groupMembersGetter
 }
 
-// getNumGroups retorna número total de grupos (incluindo grupo 0)
-func getNumGroups() int {
-	if groupMembersGetter == nil {
-		return 5 // Fallback para 5 grupos se não inicializado
-	}
-	// Conta grupos definidos (assume grupos sequenciais 0,1,2,3,4...)
-	// Procura o maior grupo definido
-	maxGroup := 0
-	for g := 0; g < 100; g++ { // Limite razoável
-		if members := groupMembersGetter(uint32(g)); members != nil && len(members) > 0 {
-			if g > maxGroup {
-				maxGroup = g
-			}
-		}
-	}
-	return maxGroup + 1 // +1 porque grupos começam em 0
-}
-
-// getNumDataGroups retorna número de grupos de dados (exclui grupo 0)
-func getNumDataGroups() int {
-	return getNumGroups() - 1
-}
 
 // Allocates a new Request object from a client request message and adds it by calling Add().
 func AddReqMsg(reqMsg *pb.ClientRequest) *Request {
@@ -558,19 +561,14 @@ func GetBucketNr(req *pb.ClientRequest) int {
 	}
 	
 	// MultiPaxos: bucket intercalado por grupo
-	// Fórmula: bucket = groupId + numGroups * offset
+	// Fórmula: bucket = posição do grupo + numGroups * offset (posição na lista de grupos)
 	// IMPORTANTE: numBuckets deve ser múltiplo de numGroups para distribuição uniforme
-	numGroups := getNumGroups()
+	g, numGroups := groupIndex(req.GetGroupId())
 	if numGroups <= 0 {
 		numGroups = 1
 	}
-	
-	g := int(req.GetGroupId())
 	if g < 0 {
 		g = 0
-	}
-	if g >= numGroups {
-		g = g % numGroups
 	}
 	
 	// Calcula quantos buckets cada grupo pode ter

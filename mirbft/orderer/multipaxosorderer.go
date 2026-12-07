@@ -131,7 +131,9 @@ func (o *MultiPaxosOrderer) Init(mgr manager.Manager) {
 		if GetGlobalMulticastOrderer() != nil {
 			o.am = GetGlobalMulticastOrderer().am
 		} else {
+			// Broadcast: um único grupo, o 0, com todos os nós.
 			o.am = NewAtomicMulticast()
+			o.am.DefineGroup(0, membership.AllNodeIDs()...)
 		}
 	}
 	o.emit = func(pm *pb.ProtocolMessage) {
@@ -247,15 +249,14 @@ func (o *MultiPaxosOrderer) runSegment(seg manager.Segment) {
 
 	// snOffset é a posição deste grupo no intercalamento global de SN (stride = numGroups).
 	// Broadcast (MultiPaxos simples, sem grupos): stride = nós/líderes paralelos, offset = ID do nó.
-	// Multicast: stride = só grupos de dados; o grupo 0 (todos os nós) não ocupa posição
-	// (ver GetDataGroupIndex), senão aquele SN ficaria vazio pra sempre.
+	// Multicast: stride = nº de grupos, offset = posição do grupo na lista (GroupIndex).
 	var numGroups, snOffset int32
 	if isBroadcast {
 		numGroups = int32(len(membership.AllNodeIDs()))
 		snOffset = int32(groupId)
 	} else {
-		idx, total := o.am.GetDataGroupIndex(groupId)
-		if idx < 0 { idx, total = 0, 1 } // salvaguarda; não deveria acontecer pra um grupo de dados real
+		idx, total := o.am.GroupIndex(groupId)
+		if idx < 0 { idx, total = 0, 1 } // salvaguarda; não deveria acontecer pra um grupo real
 		numGroups, snOffset = total, idx
 	}
 	if numGroups == 0 { numGroups = 1 }
@@ -277,8 +278,7 @@ func (o *MultiPaxosOrderer) runSegment(seg manager.Segment) {
 	go func(gid uint32, offset int32) {
 		t := time.NewTicker(o.proposeEvery)
 		defer t.Stop()
-		// Ponto de partida deste grupo no intercalamento: firstSN + offset (offset denso, ver
-		// snOffset acima -- não é mais o gid literal, senão o stride teria buraco no grupo 0).
+		// Ponto de partida deste grupo no intercalamento: firstSN + offset (posição do grupo).
 		currentSN := seg.FirstSN() + offset
 
 		// Broadcast: percorre exatamente os SNs que o Manager atribuiu a este segmento (SNs()).
@@ -394,7 +394,7 @@ func (o *MultiPaxosOrderer) getOrCreateInstance(sn int32, gid uint32, seg manage
 // relativa de checkpoints que CheckpointInterval teria num log não particionado em grupos.
 func (o *MultiPaxosOrderer) recordGroupCommit(sn int32) {
 	if !o.skipHandlerRegistration || o.am == nil { return }
-	_, numGroups := o.am.GetDataGroupIndex(o.ownedGroupID)
+	_, numGroups := o.am.GroupIndex(o.ownedGroupID)
 	if numGroups < 1 { numGroups = 1 }
 	interval := int32(config.Config.CheckpointInterval) / numGroups
 	if interval < 1 { interval = 1 }

@@ -1,5 +1,5 @@
 // MultiPaxos Group Management - Gerenciamento de grupos para multicast atômico.
-// Grupo 0: todos os nós (usado pelo broadcast). Grupos 1+: dados (subconjuntos).
+// Multicast: só os grupos do groups.yml. Broadcast: um único grupo com todos os nós.
 package orderer
 
 import (
@@ -9,13 +9,12 @@ import (
 	"sort"
 	"sync"
 	"gopkg.in/yaml.v2"
-	"github.com/hyperledger-labs/mirbft/membership"
 )
 
 type GroupID uint32
 
-// AtomicMulticast é o registro compartilhado de quais nós pertencem a cada grupo. Grupo 0 tem
-// todos os nós (broadcast e numeração dos buckets); grupos 1+ são grupos de dados.
+// AtomicMulticast é o registro compartilhado de quais nós pertencem a cada grupo. Os ids são só
+// nomes: a posição de cada grupo nos SNs e nos buckets é a sua ordem na lista (GroupIndex).
 type AtomicMulticast struct {
 	mu        sync.RWMutex
 	groups    map[GroupID][]int32 // grupo -> lista de IDs dos nós membros
@@ -27,9 +26,7 @@ type GroupConfig struct {
 }
 
 func NewAtomicMulticast() *AtomicMulticast {
-	am := &AtomicMulticast{groups: make(map[GroupID][]int32)}
-	am.groups[0] = membership.AllNodeIDs()
-	return am
+	return &AtomicMulticast{groups: make(map[GroupID][]int32)}
 }
 
 func (am *AtomicMulticast) DefineGroup(g GroupID, members ...int32) {
@@ -58,23 +55,16 @@ func (am *AtomicMulticast) GetDefinedGroups() []uint32 {
 	return groups
 }
 
-// GetDataGroupIndex retorna a posição 0-based de gid entre os grupos de dados (sem o grupo 0) e o
-// total de grupos de dados: o offset e o passo de SN de cada grupo no log intercalado. Todo nó
-// calcula o mesmo índice porque parte da mesma lista ordenada (GetDefinedGroups).
-func (am *AtomicMulticast) GetDataGroupIndex(gid uint32) (idx int32, total int32) {
+// GroupIndex retorna a posição de gid na lista ordenada de grupos e o total de grupos: o offset e
+// o passo do grupo nos SNs e nos buckets. Todo nó calcula o mesmo valor (mesma lista ordenada).
+func (am *AtomicMulticast) GroupIndex(gid uint32) (idx int32, total int32) {
 	all := am.GetDefinedGroups()
-	data := make([]uint32, 0, len(all))
-	for _, g := range all {
-		if g != 0 {
-			data = append(data, g)
-		}
-	}
-	for i, g := range data {
+	for i, g := range all {
 		if g == gid {
-			return int32(i), int32(len(data))
+			return int32(i), int32(len(all))
 		}
 	}
-	return -1, int32(len(data))
+	return -1, int32(len(all))
 }
 
 func (am *AtomicMulticast) LoadGroupsFromYAML(filename string) error {

@@ -98,10 +98,11 @@ func (i *mpxInstance) initGroupBuckets() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	numBuckets := len(request.Buckets)
-	numGroups := len(i.parent.am.GetDefinedGroups())
-	if numGroups == 0 { numGroups = 1 }
+	// Buckets do grupo: posição do grupo na lista, de nGrupos em nGrupos (como GetBucketNr).
+	idx, numGroups := i.parent.am.GroupIndex(i.bucketId)
+	if idx < 0 || numGroups == 0 { idx, numGroups = 0, 1 }
 	i.groupBucketIDs = make([]int, 0)
-	for b := int(i.bucketId); b < numBuckets; b += numGroups {
+	for b := int(idx); b < numBuckets; b += int(numGroups) {
 		i.groupBucketIDs = append(i.groupBucketIDs, b)
 	}
 	i.groupBucketGroup = request.NewBucketGroup(i.groupBucketIDs)
