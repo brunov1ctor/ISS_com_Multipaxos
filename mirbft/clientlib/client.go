@@ -211,30 +211,10 @@ func (c *Client) DeleteAuto(key string) (bool, error) {
 	return resp.Found, nil
 }
 
-// Transfer move amount de fromKey (no grupo fromGroup) pra toKey (no grupo toGroup). Ver
-// limitação documentada no plano: sem atomicidade/rollback entre grupos -- débito e crédito
-// aplicam incondicionalmente, só com ordem relativa consistente garantida (entrega por SN nos nós).
-func (c *Client) Transfer(fromGroup uint32, fromKey string, toGroup uint32, toKey string, amount int64) error {
-	groups := []uint32{fromGroup, toGroup}
-	if fromGroup > toGroup {
-		groups = []uint32{toGroup, fromGroup}
-	}
-	_, err := c.call(groups, request.EncodeTransfer(fromGroup, fromKey, toGroup, toKey, amount))
-	return err
-}
-
-// Multicast envia payload para o grupo, em ordem total global. Payloads no formato da API
+// Multicast envia payload a um único grupo, em ordem total global. Payloads no formato da API
 // (PUT/GET...) são aplicados na máquina de estados; os demais só são ordenados e entregues.
 func (c *Client) Multicast(groupID uint32, payload []byte) (*pb.ClientResponse, error) {
-	return c.MulticastGroups([]uint32{groupID}, payload)
-}
-
-// MulticastGroups envia payload para vários grupos ao mesmo tempo.
-func (c *Client) MulticastGroups(groups []uint32, payload []byte) (*pb.ClientResponse, error) {
-	if len(groups) == 0 {
-		return nil, fmt.Errorf("multicast sem grupo de destino")
-	}
-	return c.call(groups, payload)
+	return c.call([]uint32{groupID}, payload)
 }
 
 func (c *Client) Close() {}

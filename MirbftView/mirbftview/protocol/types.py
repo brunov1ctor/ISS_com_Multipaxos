@@ -29,7 +29,6 @@ class Phase(Enum):
 
 class MsgType(Enum):
     CLIENT_REQUEST = auto()
-    SN_POS = auto()             # posição de uma cross-op num grupo (sndeliver.go)
     PREPARE = auto()
     PROMISE = auto()
     ACCEPT = auto()
@@ -90,7 +89,7 @@ class Message:
     # reescrito por _tag_messages e sem payload próprio, já que uma instância não tem UM
     # payload, tem vários membros). Setado uma vez na criação (phase_commit_notify) e nunca
     # mais tocado -- é o que permite o popup de inspeção mostrar o resultado de verdade
-    # (found=.../OK...) de um put/get/transfer específico, não um "COMMITTED" genérico.
+    # (found=.../OK...) de um put/get/delete específico, não um "COMMITTED" genérico.
     api_snapshot: Optional[dict] = None
     # Mensagem que só começa a voar depois que esta (e todas as demais em
     # trânsito) chegarem: encadeia dois saltos, ex.: líder -> proxy e depois
@@ -119,7 +118,6 @@ class RequestInfo:
     quorum: int = 2
     promises_received: int = 0
     accepted_received: int = 0
-    is_cross_group: bool = False
     touched_groups: list[int] = field(default_factory=list)
     batch_digest: str = ""
     proxy_node: int = -1        # NOVO: nó que recebeu do cliente (proxy)
@@ -134,54 +132,19 @@ class RequestInfo:
     #            batch -> ACCEPT -> ... -> NOTIFY. Cada grupo roda uma instância por vez.
     kind: str = "request"
     # Só em instâncias: os pedidos que entraram no batch (dicts com client_id, client_sn,
-    # proxy, color, cross, label, payload).
+    # proxy, color, label, payload).
     members: list = field(default_factory=list)
 
 
 def key_to_group(key: str, num_data_groups: int) -> int:
     """Mesmo algoritmo de keyToGroup em request.go:357-371:
-    1 + (CRC32(key) % numDataGroups) — grupos numerados 1..numDataGroups,
-    excluindo o grupo 0. zlib.crc32 usa o mesmo polinômio
+    CRC32(key) % numDataGroups — grupos numerados 0..numDataGroups-1. zlib.crc32 usa o mesmo polinômio
     IEEE 802.3 que crc32.ChecksumIEEE do Go, então o resultado é idêntico
     byte a byte para a mesma chave."""
     import zlib
     if not key or num_data_groups < 1:
-        return 1
-    return 1 + (zlib.crc32(key.encode()) % num_data_groups)
-
-
-def parse_cross_op_group_weights(spec: str) -> list[tuple[int, int]]:
-    """Espelha parseCrossOpGroupWeights (config.go): "2:70,3:25,4:5" -> lista de
-    (nº de grupos, limiar acumulado). Entradas com < 2 grupos ou peso <= 0 são
-    ignoradas; spec vazia/inválida cai em "2:100" (todo cross-op toca 2 grupos)."""
-    parsed: list[tuple[int, int]] = []
-    cumulative = 0
-    for part in (spec or "").split(","):
-        part = part.strip()
-        if not part or ":" not in part:
-            continue
-        g_s, w_s = part.split(":", 1)
-        try:
-            groups, weight = int(g_s.strip()), int(w_s.strip())
-        except ValueError:
-            continue
-        if groups < 2 or weight <= 0:
-            continue
-        cumulative += weight
-        parsed.append((groups, cumulative))
-    return parsed or [(2, 1)]
-
-
-def pick_cross_op_group_count(seq_nr: int, cumulative: list[tuple[int, int]]) -> int:
-    """Espelha PickCrossOpGroupCount (config.go): escolha determinística de quantos
-    grupos o cross-op de número `seq_nr` toca, por CRC32("crossopgroups-<seqNr>")."""
-    import zlib
-    h = zlib.crc32(f"crossopgroups-{seq_nr}".encode())
-    pick = h % cumulative[-1][1]
-    for groups, threshold in cumulative:
-        if pick < threshold:
-            return groups
-    return cumulative[-1][0]
+        return 0
+    return zlib.crc32(key.encode()) % num_data_groups
 
 
 def snapshot_client_request(req: "RequestInfo") -> dict:
@@ -204,6 +167,11 @@ def snapshot_client_request(req: "RequestInfo") -> dict:
         "signature": sig,
         "group_id": req.group_id,
         "touched_groups": list(req.touched_groups),
+        # Instância: o lote que ela leva; cada pedido tem posição (SN, índice na lista).
+        "batch": ([m.get("payload") or m.get("label", "")
+                   for m in (getattr(req, "members", None) or [])]
+                  if getattr(req, "kind", "") == "instance" else None),
+        "sn": req.sn,
     }
 
 

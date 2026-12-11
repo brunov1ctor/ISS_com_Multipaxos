@@ -6,7 +6,6 @@ Conceito-chave:
   - O líder NÃO propõe cada request individualmente.
   - Ele acumula requests no bucket até atingir batch_size OU batch_timeout.
   - Depois corta o batch (CutBatch) e propõe o batch inteiro num único slot.
-  - Cross-ops são propostas imediatamente (batch de 1, sem espera).
 """
 
 import hashlib
@@ -19,7 +18,6 @@ class PendingRequest:
     client_id: int
     client_sn: int
     payload_hash: str
-    is_cross_group: bool = False
     touched_groups: list[int] = field(default_factory=list)
 
 
@@ -29,7 +27,7 @@ class BatchResult:
     requests: list[PendingRequest]
     digest: str
     bucket_id: int
-    cut_reason: str  # "size", "timeout", "cross_op_immediate"
+    cut_reason: str  # "size", "timeout"
 
     @property
     def size(self) -> int:
@@ -40,11 +38,10 @@ class BatchCutter:
     """Simula o CutBatch do BucketGroup.
 
     Lógica real (bucketgroup.go):
-      1. Se cross-op chega → corta imediatamente (batch de 1)
-      2. Senão, espera até:
+      1. Espera até:
          a) totalRequests >= batchSize → corta
          b) timeout expira → corta com o que tem
-      3. Requests são removidas do bucket ao cortar
+      2. Requests são removidas do bucket ao cortar
     """
 
     def __init__(self, bucket_id: int, batch_size: int = 4, batch_timeout_ticks: int = 10):
@@ -65,12 +62,8 @@ class BatchCutter:
         return [f"sn={r.client_sn} h={r.payload_hash[:8]}" for r in self._pending]
 
     def add_request(self, req: PendingRequest) -> BatchResult | None:
-        """Adiciona request ao bucket. Retorna batch se cross-op (corte imediato)."""
+        """Adiciona request ao bucket. Retorna batch se encheu."""
         self._pending.append(req)
-
-        # Cross-op: corte imediato (batch de 1, sem acumulação)
-        if req.is_cross_group:
-            return self._cut([req], "cross_op_immediate")
 
         # Atingiu batch_size: corta
         if len(self._pending) >= self.batch_size:

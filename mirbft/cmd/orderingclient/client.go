@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"hash/crc32"
 	"os"
 	"sort"
 	"strings"
@@ -44,7 +45,6 @@ func RunBenchmarkClients(outPrefix string) {
 	logger.Info().
 		Int("numClients", numClients).
 		Int("numRequests", numRequests).
-		Int("crossOpRatio", config.Config.CrossOpRatio).
 		Msg("Starting clients.")
 
 	wg := sync.WaitGroup{}
@@ -287,21 +287,13 @@ func (c *client) discoverPeers(dServAddr string) {
 }
 
 // createPayload generates only the payload bytes (no signature).
-// Deterministically picks a cross-group (TX) or single-group (GET) operation based on
-// seqNr and the configured CrossOpRatio (percentage of requests that are cross-group).
+// Each request touches a single group (GET of one key).
 func (c *client) createPayload(seqNr int32) []byte {
 	var basePayload string
 	if config.Config.ApiWorkingSetSize > 0 {
 		basePayload = c.createAPIPayload(seqNr)
-	} else if int(seqNr)%100 < config.Config.CrossOpRatio {
-		numGroups := config.PickCrossOpGroupCount(seqNr)
-		keys := make([]string, numGroups)
-		for i := 0; i < numGroups; i++ {
-			keys[i] = fmt.Sprintf("K%08d", seqNr+int32(i)*1000)
-		}
-		basePayload = "TX " + strings.Join(keys, ",")
 	} else {
-		basePayload = fmt.Sprintf("GET K%08d", seqNr)
+		basePayload = "GET " + skewedKey(seqNr)
 	}
 
 	// Add padding to reach configured payload size
@@ -312,15 +304,32 @@ func (c *client) createPayload(seqNr int32) []byte {
 	return []byte(basePayload + " " + strings.Repeat("X", paddingSize))
 }
 
+// skewedKey: chave do pedido. Com HotGroupPct > 0, procura um sufixo que leve a chave ao
+// primeiro grupo (HotGroupPct% dos pedidos) ou a outro grupo, pelo mesmo hash das réplicas.
+func skewedKey(seqNr int32) string {
+	key := fmt.Sprintf("K%08d", seqNr)
+	n := uint32(config.Config.SkewNumGroups)
+	if config.Config.HotGroupPct <= 0 || n < 2 {
+		return key
+	}
+	hot := int(seqNr)%100 < config.Config.HotGroupPct
+	for i := 1; ; i++ {
+		if (crc32.ChecksumIEEE([]byte(key))%n == 0) == hot {
+			return key
+		}
+		key = fmt.Sprintf("K%08d-%d", seqNr, i)
+	}
+}
+
 // createAPIPayload gera o payload REAL da API (APIPUT/APIGET/APIDELETE), usado só quando
-// config.Config.ApiWorkingSetSize > 0 ("overload ... --api"). As primeiras ApiWorkingSetSize
+// config.Config.ApiWorkingSetSize > 0 ("overload ... --chaves"). As primeiras ApiWorkingSetSize
 // requisições (seqNr < ApiWorkingSetSize, enviadas por seedAPIWorkingSet ANTES do laço de envio
 // normal começar -- ver Run()) são a FASE DE SEMEADURA: um APIPUT sequencial, uma chave nova
 // por seqNr. Depois disso (fase medida, i começa em ApiWorkingSetSize no laço principal -- ver
 // Run()), cada requisição escolhe uma chave DENTRE AS JÁ SEMEADAS (seqNr % ApiWorkingSetSize) e
 // decide PUT (sobrescreve a mesma chave, nunca cria chave nova -- não mistura "custo de
 // operação" com "custo do dataset crescer") / DELETE / GET, pela mesma lógica determinística
-// por seqNr que CrossOpRatio já usa (sem aleatoriedade real). found=true garantido de verdade
+// por seqNr (sem aleatoriedade real). found=true garantido de verdade
 // pros GETs da fase medida, porque toda chave consultada foi realmente escrita na semeadura.
 func (c *client) createAPIPayload(seqNr int32) string {
 	n := int32(config.Config.ApiWorkingSetSize)
@@ -421,12 +430,12 @@ func (c *client) Run(wg *sync.WaitGroup) {
 
 		// Wait for first bucket assignment before submitting -- movido pra ANTES do timer de
 		// ClientRunTime ser armado (ver abaixo), porque a fase de semeadura do modo
-		// "overload --api" (seedAPIWorkingSet) precisa rodar antes do timer começar a contar,
+		// "overload --chaves" (seedAPIWorkingSet) precisa rodar antes do timer começar a contar,
 		// senão consumiria parte da duração pedida pelo usuário em vez de só a fase medida.
 		<-c.bucketAssignmentReady
 		c.log.Info().Msg("Bucket assignment ready.")
 
-		// Fase de semeadura do modo "overload --api" (ver createAPIPayload) -- sem efeito
+		// Fase de semeadura do modo "overload --chaves" (ver createAPIPayload) -- sem efeito
 		// (startSeqNr fica 0, igual sempre foi) quando ApiWorkingSetSize não está configurado.
 		startSeqNr := int32(0)
 		if config.Config.ApiWorkingSetSize > 0 {
@@ -545,7 +554,7 @@ func (c *client) Run(wg *sync.WaitGroup) {
 	_ = c.logFile.Close()
 }
 
-// seedAPIWorkingSet roda a fase de semeadura do modo "overload --api" (ver createAPIPayload):
+// seedAPIWorkingSet roda a fase de semeadura do modo "overload --chaves" (ver createAPIPayload):
 // manda ApiWorkingSetSize requisições APIPUT (ClientSn 0..N-1) o mais rápido possível -- sem
 // limite de rate, só o watermark window que submitRequest já respeita sozinho (canal
 // bufferizado, bloqueia quando cheio) -- e espera todas serem confirmadas antes de devolver.
@@ -897,9 +906,9 @@ func (c *client) guessTargetOrderers(req *pb.ClientRequest) []int32 {
 	// If request has no TouchedGroups, send to proxy for preprocessing
 	// Cliente SEMPRE envia para proxy para preprocessamento
 	// Servidor vai calcular TouchedGroups e fazer roteamento correto
-	if config.Config.CrossOpProxyNodeID >= 0 {
-		c.log.Trace().Int32("clSn", req.RequestId.ClientSn).Int32("proxy", config.Config.CrossOpProxyNodeID).Msg("Sending to proxy for preprocessing")
-		return []int32{config.Config.CrossOpProxyNodeID}
+	if config.Config.ProxyNodeID >= 0 {
+		c.log.Trace().Int32("clSn", req.RequestId.ClientSn).Int32("proxy", config.Config.ProxyNodeID).Msg("Sending to proxy for preprocessing")
+		return []int32{config.Config.ProxyNodeID}
 	}
 	nodeIDs := membership.AllNodeIDs()
 	// Broadcast com Single: só o líder (primeiro nó) propõe e o nó que recebe não repassa,

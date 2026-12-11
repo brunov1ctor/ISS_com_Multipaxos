@@ -9,8 +9,8 @@ import argparse
 import sys
 
 HEADER = """-- Throughput/batch-size por grupo de dados, via seqNr % numGroups (idx denso,
--- conferido em orderer/multipaxosgroup.go:GetDataGroupIndex). groupId = idx + 1 assume
--- groups.yml sem buraco na numeracao.
+-- conferido em orderer/multipaxosgroup.go:GroupIndex). groupId = idx assume groups.yml
+-- numerado de 0 a N-1, sem buraco.
 --
 -- GERADO por scripts/analyze/gen-por-grupo.py -- nao editar a mao, regenerar ao mudar o
 -- numero de grupos de dados do groups.yml:
@@ -40,12 +40,12 @@ WHERE
 """
 
 FOOTER = """-- request.clSn nao carrega grupo/SN -- latencia por grupo so e direta em rodadas
--- pinadas (overload <grupo> ... --api), onde a rodada inteira ja e de um grupo so.
+-- pinadas (overload <grupo> ... --chaves), onde a rodada inteira ja e de um grupo so.
 """
 
 
 def commit_rate_block(idx: int, num_groups: int) -> str:
-    group_id = idx + 1
+    group_id = idx
     return (
         f"-- export commit-rate-trunc-g{group_id}.val\n"
         f"SELECT count(*) / ((max(ts) - min(ts))/1000000.0)\n"
@@ -56,7 +56,7 @@ def commit_rate_block(idx: int, num_groups: int) -> str:
 
 
 def batch_size_block(idx: int, num_groups: int) -> str:
-    group_id = idx + 1
+    group_id = idx
     return (
         f"-- export batch-size-avg-trunc-g{group_id}.val\n"
         f"SELECT avg(val)\n"
@@ -67,7 +67,7 @@ def batch_size_block(idx: int, num_groups: int) -> str:
 
 
 def ncommit_block(idx: int, num_groups: int) -> str:
-    group_id = idx + 1
+    group_id = idx
     return (
         f"-- export ncommit-trunc-g{group_id}.val\n"
         f"SELECT count(*)\n"
@@ -92,7 +92,7 @@ def generate(num_groups: int) -> str:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--num-groups", type=int, required=True,
-                         help="Numero de grupos de dados (sem o grupo 0), conforme groups.yml")
+                         help="Numero de grupos de dados, conforme groups.yml")
     parser.add_argument("--out", type=str, default=None,
                          help="Arquivo de saida (default: stdout)")
     args = parser.parse_args()

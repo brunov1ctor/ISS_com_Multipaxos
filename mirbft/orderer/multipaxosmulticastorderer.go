@@ -1,5 +1,5 @@
-// MultiPaxosMulticast Orderer: um MultiPaxos por grupo de dados (grupos 1..N). Cada nó entrega
-// os SNs dos seus grupos em ordem; a cross-op fica na maior posição entre os grupos (sndeliver.go).
+// MultiPaxosMulticast Orderer: um MultiPaxos por grupo de dados. Cada pedido vai a um único grupo;
+// cada nó entrega os SNs dos seus grupos em ordem (sndeliver.go).
 package orderer
 
 import (
@@ -7,10 +7,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"github.com/hyperledger-labs/mirbft/config"
 	"github.com/hyperledger-labs/mirbft/crypto"
 	"github.com/hyperledger-labs/mirbft/log"
@@ -34,6 +34,9 @@ type MultiPaxosMulticastOrderer struct {
 	mgr            manager.Manager               // manager do ISS; usado só para assinar novos segmentos (Start -> SubscribeOrderer)
 	groupsFilePath string                        // caminho do YAML com a definição dos grupos (groups.yml)
 	// CSMR Output Processing: proxy tracks pending requests
+	bktMu    sync.Mutex
+	bktAdded map[uint32]int
+	bktSn4   map[uint32]int32
 	proxyPending   sync.Map // key: "clientId:clientSn" -> int32 (proxyNodeID)
 	// Entrega por SN dos grupos deste nó (sndeliver.go).
 	snd *SNDeliverer
@@ -92,7 +95,7 @@ func (o *MultiPaxosMulticastOrderer) Init(mngr manager.Manager) {
 			logger.Error().Err(err).Str("path", path).Msg("OrderLogFile")
 		}
 	}
-	o.snd = NewSNDeliverer(firstSN, stride, o.sendSNPos, o.sendToGroupCopy, o.deliverSN)
+	o.snd = NewSNDeliverer(firstSN, stride, o.deliverSN)
 	// Um orderer por grupo
 	for _, gid := range o.am.GetDefinedGroups() {
 		ord := &MultiPaxosOrderer{am: o.am, ownedGroupID: gid, skipHandlerRegistration: true}
@@ -137,9 +140,52 @@ func (o *MultiPaxosMulticastOrderer) Start(wg *sync.WaitGroup) {
 		for range segCh {
 		}
 	}()
+	go o.bucketStatusLoop()
 	o.orderersMu.RLock()
 	defer o.orderersMu.RUnlock()
 	for _, orderer := range o.groupOrderers { orderer.Start(wg) }
+}
+
+// addToBucket põe o pedido no bucket e conta a chegada por grupo (para o [BKT]).
+func (o *MultiPaxosMulticastOrderer) addToBucket(req *pb.ClientRequest) {
+	request.AddDirectToBucket(req)
+	o.bktMu.Lock()
+	if o.bktAdded == nil {
+		o.bktAdded, o.bktSn4 = map[uint32]int{}, map[uint32]int32{}
+	}
+	o.bktAdded[req.GroupId]++
+	if req.RequestId.GetClientId() == 4 && req.RequestId.GetClientSn() > o.bktSn4[req.GroupId] {
+		o.bktSn4[req.GroupId] = req.RequestId.GetClientSn()
+	}
+	o.bktMu.Unlock()
+}
+
+// bucketStatusLoop imprime a cada 5 s quantos pedidos esperam nos buckets de cada grupo deste nó.
+func (o *MultiPaxosMulticastOrderer) bucketStatusLoop() {
+	for range time.Tick(5 * time.Second) {
+		s := "[BKT]"
+		for _, gid := range o.am.GetDefinedGroups() {
+			if !o.am.IsMember(gid, membership.OwnID) {
+				continue
+			}
+			idx, n := o.am.GroupIndex(gid)
+			if idx < 0 || n < 1 {
+				continue
+			}
+			tot := 0
+			for b := int(idx); b < len(request.Buckets); b += int(n) {
+				tot += request.Buckets[b].Len()
+			}
+			o.bktMu.Lock()
+			if o.bktAdded == nil {
+				o.bktAdded, o.bktSn4 = map[uint32]int{}, map[uint32]int32{}
+			}
+			s += fmt.Sprintf(" G%d=%d+%d/c4sn%d", gid, tot, o.bktAdded[gid], o.bktSn4[gid])
+			o.bktAdded[gid] = 0
+			o.bktMu.Unlock()
+		}
+		fmt.Println(s)
+	}
 }
 
 func (o *MultiPaxosMulticastOrderer) HandleMessage(pm *pb.ProtocolMessage) {
@@ -182,12 +228,6 @@ func (o *MultiPaxosMulticastOrderer) HandleMessage(pm *pb.ProtocolMessage) {
 			}
 			return
 		}
-		if strings.HasPrefix(payload, SYSTEM_SN_POS) {
-			if p, ok := parseSNPos(payload); ok {
-				o.snd.OnPos(p.id, p.groups, p.gid, p.pos)
-			}
-			return
-		}
 		if strings.HasPrefix(payload, "SYSTEM:") {
 			return // mensagem de sistema desconhecida: nunca vai para o bucket
 		}
@@ -197,7 +237,7 @@ func (o *MultiPaxosMulticastOrderer) HandleMessage(pm *pb.ProtocolMessage) {
 			if o.am.IsMember(req.GroupId, membership.OwnID) {
 				// All forwarded requests bypass Buffer/watermark
 				// (watermark is managed by the proxy that received from client)
-				request.AddDirectToBucket(req)
+				o.addToBucket(req)
 			}
 		}
 		return
@@ -245,7 +285,7 @@ func (o *MultiPaxosMulticastOrderer) sendToGroup(req *pb.ClientRequest, groupID 
 	for _, nodeID := range members {
 		if nodeID == membership.OwnID {
 			// Bypass Buffer/watermark — inject directly into bucket
-			request.AddDirectToBucket(req)
+			o.addToBucket(req)
 			break
 		}
 	}
@@ -253,34 +293,6 @@ func (o *MultiPaxosMulticastOrderer) sendToGroup(req *pb.ClientRequest, groupID 
 		if nodeID == membership.OwnID { continue }
 		messenger.EnqueueMsg(&pb.ProtocolMessage{SenderId: membership.OwnID, Sn: -1,
 			Msg: &pb.ProtocolMessage_GroupForward{GroupForward: &pb.GroupForward{Req: req}}}, nodeID)
-	}
-}
-
-// sendToGroupCopy envia ao grupo uma cópia da requisição com o GroupId dele.
-func (o *MultiPaxosMulticastOrderer) sendToGroupCopy(req *pb.ClientRequest, groupID uint32) {
-	o.sendToGroup(&pb.ClientRequest{
-		RequestId: req.RequestId, Payload: req.Payload, Signature: req.Signature,
-		Pubkey: req.Pubkey, GroupId: groupID, TouchedGroups: req.TouchedGroups,
-	}, groupID)
-}
-
-// sendSNPos avisa a posição da cópia de uma cross-op aos membros dos outros grupos tocados.
-func (o *MultiPaxosMulticastOrderer) sendSNPos(p snPosMsg) {
-	payload := []byte(formatSNPos(p))
-	sent := map[int32]bool{membership.OwnID: true}
-	for _, n := range o.am.GetGroupMembers(p.gid) {
-		sent[n] = true // já sabem pelo próprio log
-	}
-	for _, g := range p.groups {
-		for _, n := range o.am.GetGroupMembers(g) {
-			if sent[n] {
-				continue
-			}
-			sent[n] = true
-			messenger.EnqueuePriorityMsg(&pb.ProtocolMessage{SenderId: membership.OwnID, Sn: -1,
-				Msg: &pb.ProtocolMessage_GroupForward{GroupForward: &pb.GroupForward{Req: &pb.ClientRequest{
-					RequestId: &pb.RequestID{ClientId: membership.OwnID}, Payload: payload}}}}, n)
-		}
 	}
 }
 
@@ -489,9 +501,7 @@ func (o *MultiPaxosMulticastOrderer) topologyDump() string {
 
 	fmt.Fprintf(&b, "\nGrupos (%d):\n", len(o.am.GetDefinedGroups()))
 	for _, gid := range o.am.GetDefinedGroups() {
-		if gid != 0 {
-			fmt.Fprintf(&b, "  G%d: membros %v\n", gid, o.am.GetGroupMembers(gid))
-		}
+		fmt.Fprintf(&b, "  G%d: membros %v\n", gid, o.am.GetGroupMembers(gid))
 	}
 	return b.String()
 }
@@ -514,26 +524,14 @@ func (o *MultiPaxosMulticastOrderer) PreprocessRequest(req *pb.ClientRequest) bo
 	if strings.HasPrefix(string(req.Payload), "SYSTEM:COMMIT_NOTIFY") { return true }
 	if req.GetRequestId() == nil { return true }
 
-	// Já foi preprocessada antes NESTE MESMO nó (registrado em proxyPending) — evita
-	// redespachar/registrar proxy de novo se a mesma requisição passar por aqui outra vez.
-	// NÃO cobre reencaminhamento remoto: isso é tratado inteiramente em HandleMessage/
-	// GroupForward (AddDirectToBucket direto), que nunca chama PreprocessRequest — confirmado
-	// lendo o código. Por isso o caso single-group precisa checar proxyPending de verdade, em
-	// vez de inferir "já processada" só pela forma de GroupId/TouchedGroups: um cliente que já
-	// define o grupo sozinho (overload <grupo>, ou Put/Get/Delete com grupo explícito) chega
-	// aqui com GroupId>0 e TouchedGroups=[grupo] na PRIMEIRA vez — sem essa checagem, caía
-	// direto no "return false" como se já tivesse sido roteada, nunca chegando a sendToGroup/
-	// AddDirectToBucket, e a requisição nunca entrava em nenhum lote (bug real, achado rodando
-	// overload --api de verdade no Emulab: commit contínuo com nReq=0, pending nunca zera).
-	if req.GroupId > 0 && len(req.TouchedGroups) == 1 {
+	// Já preprocessada neste nó (proxy registrado): não despacha de novo. O grupo 0 é um grupo
+	// válido, então GroupId não serve para saber se a requisição já foi roteada.
+	if len(req.TouchedGroups) > 0 {
 		key := fmt.Sprintf("%d:%d", req.RequestId.ClientId, req.RequestId.ClientSn)
 		if _, already := o.proxyPending.Load(key); already {
 			return false
 		}
-		// primeira vez vendo esta requisição aqui -- cai pro fluxo normal abaixo, que
-		// registra o proxy e despacha via sendToGroup/AddDirectToBucket.
 	}
-	if req.GroupId > 0 && len(req.TouchedGroups) > 1 { return false }
 
 	// Block other SYSTEM messages
 	if strings.HasPrefix(string(req.Payload), "SYSTEM:") { return true }
@@ -560,23 +558,19 @@ func (o *MultiPaxosMulticastOrderer) PreprocessRequest(req *pb.ClientRequest) bo
 	// Map to groups via ReplicaMapper
 	if len(req.TouchedGroups) == 0 {
 		req.TouchedGroups = request.ReplicaMapper(req.Payload)
-		sort.Slice(req.TouchedGroups, func(i, j int) bool { return req.TouchedGroups[i] < req.TouchedGroups[j] })
 	}
-	if len(req.TouchedGroups) == 0 { return true }
-
-	// Single-group: direto ao grupo.
-	if len(req.TouchedGroups) == 1 {
-		req.GroupId = req.TouchedGroups[0]
-		// All paths use AddDirectToBucket (bypass Buffer/watermark)
-		// Watermark is managed by PROXY-RESPOND/COMMIT_NOTIFY, not by peer Buffer
-		o.sendToGroup(req, req.GroupId)
+	// Cada pedido vai a um único grupo.
+	if len(req.TouchedGroups) != 1 {
+		logger.Error().Int("grupos", len(req.TouchedGroups)).Int32("clientId", req.RequestId.ClientId).
+			Msg("PreprocessRequest: pedido deve tocar exatamente um grupo")
+		o.proxyPending.Delete(key)
+		messenger.RespondToClient(req.RequestId.ClientId, &pb.ClientResponse{
+			ClientSn: req.RequestId.ClientSn, Error: "pedido deve tocar exatamente um grupo"})
 		return true
 	}
-	// Cross-op: uma cópia a cada grupo tocado; cada grupo a decide num SN próprio e a entrega
-	// usa a maior posição entre eles (sndeliver.go).
-	for _, groupID := range req.TouchedGroups {
-		o.sendToGroupCopy(req, groupID)
-	}
+	req.GroupId = req.TouchedGroups[0]
+	// Vai direto ao bucket (sem Buffer/watermark); o watermark segue o COMMIT_NOTIFY.
+	o.sendToGroup(req, req.GroupId)
 	return true
 }
 

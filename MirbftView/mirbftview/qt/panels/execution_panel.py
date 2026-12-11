@@ -23,7 +23,7 @@ _STEPS = [
     (Phase.ACCEPT,        "Accept",   C["phase_accept"]),
     (Phase.ACCEPTED,      "Accepted", C["phase_accepted"]),
     (Phase.COMMIT,        "Commit",   C["phase_commit"]),
-    (Phase.COMMIT_NOTIFY, "Notify",   C["green"]),
+    (Phase.COMMIT_NOTIFY, "Log",      C["green"]),
 ]
 _REQUEST_COLS = (0, 2)      # [inicio, fim) das colunas de um pedido
 _INSTANCE_COLS = (2, 9)     # [inicio, fim) das colunas de uma instância
@@ -71,7 +71,7 @@ class ExecutionPanel(QWidget):
         # Métricas
         badge_y = 24
         badge_h = 32
-        n_groups = len([g for g in s.groups if g.id != 0]) if s.groups else 0
+        n_groups = len(s.groups) if s.groups else 0
         # Checkpoint agora é por grupo (ver phase_checkpoint): cada grupo tem seu próprio
         # intervalo (checkpoint_interval / nGrupos) e sua própria contagem. "Falta Ckpt" mostra
         # o grupo mais perto de completar o seu, não um progresso global único.
@@ -290,14 +290,11 @@ class ExecutionPanel(QWidget):
     @staticmethod
     def _group_text(req) -> str:
         # Instância: "G3·SN 8 ×2" (grupo, posição do log e nº de pedidos no batch).
-        # Pedido: "Cliente 1 #0" -> "c1#0", com os grupos que toca se for cross-group.
+        # Pedido: "Cliente 1 #0" -> "c1#0".
         if req.kind == "instance":
             n = len(req.members)
             return f"G{req.group_id}\u00b7SN {req.sn}" + (f" \u00d7{n}" if n else "")
-        txt = f"c{req.client_id}#{req.client_sn}"
-        if req.is_cross_group and len(req.touched_groups) > 1:
-            txt += " TX"
-        return txt
+        return f"c{req.client_id}#{req.client_sn}"
 
     @staticmethod
     def _get_color(idx: int) -> str:

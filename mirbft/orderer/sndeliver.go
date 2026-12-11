@@ -1,22 +1,17 @@
 // Entrega do multicast em ordem global: cada nó entrega os logs dos seus grupos juntos, em ordem
 // de SN, como o ISS entrega o log único. Os grupos decidem em paralelo; só a entrega espera.
-// Cross-op: cada grupo decide a sua cópia num SN próprio e avisa os outros grupos tocados
-// (SN_POS); a posição final é a maior entre as cópias.
+// Cada pedido vai a um único grupo e é entregue no SN em que esse grupo o decidiu.
 package orderer
 
 import (
 	"container/heap"
 	"fmt"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/hyperledger-labs/mirbft/config"
 	pb "github.com/hyperledger-labs/mirbft/protobufs"
 )
-
-const SYSTEM_SN_POS = "SYSTEM:SN_POS:"
 
 // snPos é a posição de um item: SN do lote e índice dentro dele.
 type snPos struct {
@@ -38,17 +33,6 @@ type snItem struct {
 	gid    uint32
 	leader bool
 	req    *pb.ClientRequest
-	cross  *snCross // nil em single-group
-}
-
-// snCross acompanha uma cross-op até todas as posições serem conhecidas.
-type snCross struct {
-	id     string
-	groups []uint32
-	known  map[uint32]snPos  // posição da cópia em cada grupo tocado
-	copies map[uint32]snItem // cópias decididas nos grupos deste nó
-	since  time.Time
-	resent bool
 }
 
 type snHeap []snItem
@@ -64,39 +48,41 @@ func (h *snHeap) Pop() interface{} {
 	return it
 }
 
-// snPosMsg é um aviso de posição a enviar (fora da trava).
-type snPosMsg struct {
-	id     string
-	groups []uint32
-	gid    uint32
-	pos    snPos
-}
-
 // SNDeliverer junta os logs dos grupos deste nó numa única sequência por SN.
 type SNDeliverer struct {
 	mu     sync.Mutex
 	stride int32
 	next   map[uint32]int32 // menor SN ainda não decidido de cada grupo deste nó
-	ready  snHeap           // itens com posição final
-	open   map[string]*snCross
-	done   map[string]bool // cross-ops já entregues
+	ready  snHeap           // itens decididos, à espera da fronteira
+	out    chan []snItem
 
-	sendPos func(snPosMsg)
-	resend  func(req *pb.ClientRequest, gid uint32)
-	out     chan []snItem
+	delivered int64 // itens entregues (para o log de estado)
+
+	adv commitSignal // dispara quando a fronteira de algum grupo avança
 }
 
+// Ahead diz se o SN sn passaria do grupo mais lento deste nó em mais de limit posições.
+// Sem esse freio um grupo rápido se adianta e a entrega linear fica esperando o lento.
+func (d *SNDeliverer) Ahead(sn, limit int32) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, nx := range d.next {
+		if sn-nx > limit {
+			return true
+		}
+	}
+	return false
+}
+
+// Advanced devolve um canal fechado no próximo avanço de fronteira.
+func (d *SNDeliverer) Advanced() <-chan struct{} { return d.adv.wait() }
+
 // NewSNDeliverer: firstSN dá o primeiro SN de cada grupo deste nó; stride = nº de grupos de dados.
-func NewSNDeliverer(firstSN map[uint32]int32, stride int32, sendPos func(snPosMsg),
-	resend func(*pb.ClientRequest, uint32), onDeliver func([]snItem)) *SNDeliverer {
+func NewSNDeliverer(firstSN map[uint32]int32, stride int32, onDeliver func([]snItem)) *SNDeliverer {
 	if stride < 1 {
 		stride = 1
 	}
-	d := &SNDeliverer{
-		stride: stride, next: map[uint32]int32{},
-		open: map[string]*snCross{}, done: map[string]bool{},
-		sendPos: sendPos, resend: resend, out: make(chan []snItem, 65536),
-	}
+	d := &SNDeliverer{stride: stride, next: map[uint32]int32{}, out: make(chan []snItem, 65536)}
 	for g, sn := range firstSN {
 		d.next[g] = sn
 	}
@@ -113,19 +99,27 @@ func NewSNDeliverer(firstSN map[uint32]int32, stride int32, sendPos func(snPosMs
 			onDeliver(items)
 		}
 	}()
-	go d.resendLoop()
+	go d.statusLoop()
 	return d
 }
 
-func isMultiGroup(req *pb.ClientRequest) bool { return req != nil && len(req.TouchedGroups) > 1 }
-
-func reqID(req *pb.ClientRequest) string {
-	return fmt.Sprintf("%d:%d", req.RequestId.GetClientId(), req.RequestId.GetClientSn())
+// statusLoop imprime a cada 5 s a fronteira de entrega.
+func (d *SNDeliverer) statusLoop() {
+	for range time.Tick(5 * time.Second) {
+		fmt.Printf("[SND] out=%d\n", len(d.out)) // fora da trava: mostra se a entrega está bloqueada
+		d.mu.Lock()
+		s := fmt.Sprintf("[SND] next=%v frontier=%d delivered=%d ready=%d",
+			d.next, d.frontierLocked(), d.delivered, d.ready.Len())
+		if d.ready.Len() > 0 {
+			s += fmt.Sprintf(" readyMin=%v", d.ready[0].pos)
+		}
+		d.mu.Unlock()
+		fmt.Println(s)
+	}
 }
 
 // OnDecided recebe o lote decidido no SN sn do grupo gid (lotes vazios também), em ordem de SN.
 func (d *SNDeliverer) OnDecided(gid uint32, sn int32, batch *pb.Batch, leader bool) {
-	var pos []snPosMsg
 	d.mu.Lock()
 	nx, ok := d.next[gid]
 	if !ok || sn < nx {
@@ -137,112 +131,13 @@ func (d *SNDeliverer) OnDecided(gid uint32, sn int32, batch *pb.Batch, leader bo
 			if req == nil || req.RequestId == nil {
 				continue
 			}
-			it := snItem{pos: snPos{sn, int32(i)}, gid: gid, leader: leader, req: req}
-			if !isMultiGroup(req) {
-				heap.Push(&d.ready, it)
-				continue
-			}
-			id := reqID(req)
-			if d.done[id] {
-				continue
-			}
-			c := d.crossLocked(id, req.TouchedGroups)
-			if _, dup := c.copies[gid]; dup {
-				continue // cópia repetida no mesmo grupo: vale a primeira
-			}
-			if _, ok := c.known[gid]; !ok {
-				c.known[gid] = it.pos
-			}
-			it.cross = c
-			c.copies[gid] = it
-			pos = append(pos, snPosMsg{id: id, groups: c.groups, gid: gid, pos: it.pos})
-			d.closeLocked(c)
+			heap.Push(&d.ready, snItem{pos: snPos{sn, int32(i)}, gid: gid, leader: leader, req: req})
 		}
 	}
 	d.next[gid] = sn + d.stride
 	d.drainLocked()
 	d.mu.Unlock()
-	for _, p := range pos {
-		d.sendPos(p)
-	}
-}
-
-// OnPos registra a posição da cópia de uma cross-op no grupo gid (aviso de outro nó).
-func (d *SNDeliverer) OnPos(id string, groups []uint32, gid uint32, p snPos) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.done[id] || !d.touchesMine(groups) {
-		return
-	}
-	c := d.crossLocked(id, groups)
-	if _, ok := c.known[gid]; !ok {
-		c.known[gid] = p
-	}
-	d.closeLocked(c)
-	d.drainLocked()
-}
-
-func (d *SNDeliverer) touchesMine(groups []uint32) bool {
-	for _, g := range groups {
-		if _, ok := d.next[g]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func (d *SNDeliverer) crossLocked(id string, groups []uint32) *snCross {
-	c := d.open[id]
-	if c == nil {
-		c = &snCross{id: id, groups: append([]uint32(nil), groups...),
-			known: map[uint32]snPos{}, copies: map[uint32]snItem{}, since: time.Now()}
-		d.open[id] = c
-	}
-	return c
-}
-
-// closeLocked: com todas as posições e as cópias dos grupos deste nó, a cross-op fica pronta
-// na maior posição.
-func (d *SNDeliverer) closeLocked(c *snCross) {
-	if len(c.known) < len(c.groups) {
-		return
-	}
-	var final snPos
-	var at snItem
-	for _, g := range c.groups {
-		if _, mine := d.next[g]; mine {
-			it, ok := c.copies[g]
-			if !ok {
-				return
-			}
-			at = it
-		}
-		if p := c.known[g]; final.less(p) {
-			final = p
-		}
-	}
-	delete(d.open, c.id)
-	at.pos = final
-	heap.Push(&d.ready, at)
-}
-
-// lowerLocked: menor posição final possível de uma cross-op ainda aberta.
-func (d *SNDeliverer) lowerLocked(c *snCross) snPos {
-	var lb snPos
-	for _, g := range c.groups {
-		p, ok := c.known[g]
-		if !ok {
-			nx, mine := d.next[g]
-			if !mine {
-				continue
-			}
-			p = snPos{nx, 0}
-		}
-		if lb.less(p) {
-			lb = p
-		}
-	}
-	return lb
+	d.adv.fire()
 }
 
 func (d *SNDeliverer) frontierLocked() int32 {
@@ -256,30 +151,15 @@ func (d *SNDeliverer) frontierLocked() int32 {
 	return f
 }
 
+// drainLocked entrega, em ordem, tudo abaixo da fronteira (menor SN não decidido entre os grupos).
 func (d *SNDeliverer) drainLocked() {
-	f := d.frontierLocked()
-	limit := snPos{f, 0}
-	for _, c := range d.open {
-		if lb := d.lowerLocked(c); lb.less(limit) {
-			limit = lb
-		}
-	}
+	limit := snPos{d.frontierLocked(), 0}
 	var out []snItem
 	for d.ready.Len() > 0 && d.ready[0].pos.less(limit) {
-		it := heap.Pop(&d.ready).(snItem)
-		if it.cross == nil {
-			out = append(out, it)
-			continue
-		}
-		d.done[it.cross.id] = true
-		for _, g := range it.cross.groups {
-			if cp, ok := it.cross.copies[g]; ok {
-				cp.pos = it.pos
-				out = append(out, cp)
-			}
-		}
+		out = append(out, heap.Pop(&d.ready).(snItem))
 	}
 	if len(out) > 0 {
+		d.delivered += int64(len(out))
 		d.out <- out
 	}
 }
@@ -302,77 +182,4 @@ func (d *SNDeliverer) Behind(gid uint32) bool {
 		}
 	}
 	return false
-}
-
-// resendLoop: cross-op decidida aqui e sem posição de outro grupo depois de um prazo é
-// reenviada a esse grupo (a cópia pode ter se perdido com o proxy).
-func (d *SNDeliverer) resendLoop() {
-	after := 10 * config.Config.BatchTimeout
-	if after < time.Second {
-		after = time.Second
-	}
-	for range time.Tick(after / 2) {
-		type rs struct {
-			req *pb.ClientRequest
-			gid uint32
-		}
-		var todo []rs
-		d.mu.Lock()
-		for _, c := range d.open {
-			if c.resent || len(c.copies) == 0 || time.Since(c.since) < after {
-				continue
-			}
-			var src *snItem
-			for _, it := range c.copies {
-				it := it
-				if src == nil || it.leader {
-					src = &it
-				}
-			}
-			if !src.leader && time.Since(c.since) < 2*after {
-				continue
-			}
-			c.resent = true
-			for _, g := range c.groups {
-				if _, ok := c.known[g]; !ok {
-					todo = append(todo, rs{src.req, g})
-				}
-			}
-		}
-		d.mu.Unlock()
-		for _, r := range todo {
-			d.resend(r.req, r.gid)
-		}
-	}
-}
-
-func formatSNPos(p snPosMsg) string {
-	gs := make([]string, len(p.groups))
-	for i, g := range p.groups {
-		gs[i] = strconv.FormatUint(uint64(g), 10)
-	}
-	return fmt.Sprintf("%s%s:%d:%d:%d:%s", SYSTEM_SN_POS, p.id, p.gid, p.pos.sn, p.pos.idx, strings.Join(gs, ","))
-}
-
-// parseSNPos lê "SYSTEM:SN_POS:<cliente>:<sn cliente>:<grupo>:<sn>:<idx>:<g1,g2,...>".
-func parseSNPos(payload string) (snPosMsg, bool) {
-	f := strings.Split(strings.TrimPrefix(payload, SYSTEM_SN_POS), ":")
-	if len(f) != 6 {
-		return snPosMsg{}, false
-	}
-	gid, e1 := strconv.ParseUint(f[2], 10, 32)
-	sn, e2 := strconv.ParseInt(f[3], 10, 32)
-	idx, e3 := strconv.ParseInt(f[4], 10, 32)
-	if e1 != nil || e2 != nil || e3 != nil {
-		return snPosMsg{}, false
-	}
-	var groups []uint32
-	for _, s := range strings.Split(f[5], ",") {
-		g, err := strconv.ParseUint(s, 10, 32)
-		if err != nil {
-			return snPosMsg{}, false
-		}
-		groups = append(groups, uint32(g))
-	}
-	return snPosMsg{id: f[0] + ":" + f[1], groups: groups, gid: uint32(gid), pos: snPos{int32(sn), int32(idx)}}, true
 }

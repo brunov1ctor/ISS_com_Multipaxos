@@ -37,7 +37,7 @@ def update_thought_bubbles(sim, thought_bubbles):
                 del thought_bubbles[nid]
 
     for msg in sim.messages:
-        # Balão do CLIENTE assim que a requisição sai: tipo (single/cross-group) e a
+        # Balão do CLIENTE assim que a requisição sai: a
         # fórmula pela qual ele escolheu o proxy.
         if (msg.msg_type == MsgType.CLIENT_REQUEST and msg.from_is_client
                 and msg.req_snapshot and _client_bubble_seen.get(msg.from_id) is not msg):
@@ -141,7 +141,6 @@ def _bubble_for_msg(sim, msg):
         MsgType.ACCEPTED: f"handleAccepted()\n[{phase_name}] sn={msg.sn} quorum++",
         MsgType.COMMIT: f"handleCommit()\n[{phase_name}] sn={msg.sn} -> log",
         MsgType.COMMIT_NOTIFY: f"outputProcessing()\n[{phase_name}] COMMIT_NOTIFY",
-        MsgType.SN_POS: f"OnPos()\n[{phase_name}] posicao da cross-op",
         MsgType.CHECKPOINT: f"handleCheckpoint()\n[{phase_name}] watermarks",
         MsgType.VIEW_CHANGE: f"handleViewChange()\n[{phase_name}] ballot={msg.ballot}",
         MsgType.NEW_VIEW: f"handleNewView()\n[{phase_name}] lider confirmado",
@@ -159,23 +158,20 @@ def _bubble_for_msg(sim, msg):
     return "", C["text"], False
 
 
-def _payload_keys(payload: str):
-    """Chaves do payload como o ReplicaMapper as lê: GET k | TX k1,k2."""
+def _payload_key(payload: str):
+    """Verbo e chave do payload como o ReplicaMapper os lê: GET k."""
     parts = payload.split()
-    if len(parts) < 2:
-        return parts[0] if parts else "?", []
-    return parts[0], [k for k in parts[1].split(",") if k]
+    return (parts[0] if parts else "?"), (parts[1] if len(parts) > 1 else None)
 
 
 def _client_formula_text(sim, msg) -> str:
     snap = msg.req_snapshot
-    op, _keys = _payload_keys(snap["payload"])
-    kind = "cross-group" if op == "TX" else "single-group"
+    op, _ = _payload_key(snap["payload"])
     n = len(sim.nodes)
     sn = snap["client_sn"]
     return (
         "guessTargetOrderers()\n"
-        f"pedido {op} ({kind})\n"
+        f"pedido {op}\n"
         "proxy = clientSn % nNos\n"
         f"      = {sn} % {n} = Node {msg.to_id}"
     )
@@ -184,33 +180,14 @@ def _client_formula_text(sim, msg) -> str:
 def _proxy_formula_text(sim, msg) -> str:
     import zlib
     snap = msg.req_snapshot
-    op, keys = _payload_keys(snap["payload"])
-    nd = len([g for g in sim.groups if g.id != 0]) or 1
-    lines = [f"ReplicaMapper() {op}", f"G = 1 + crc32(chave) % {nd} (n-grupos)", ""]
-    groups = []
-    for idx, k in enumerate(keys):
+    op, k = _payload_key(snap["payload"])
+    nd = len(sim.groups) or 1
+    lines = [f"ReplicaMapper() {op}", f"G = crc32(chave) % {nd} (n-grupos)", ""]
+    if k:
         crc = zlib.crc32(k.encode())
-        g = key_to_group(k, nd)
-        groups.append(g)  # o resultado usa TODAS as chaves; só o detalhe é limitado
-        if idx == 0:
-            # Primeira chave: passo a passo, para dar para conferir a conta à mão.
-            lines += [
-                f"chave = {k}",
-                f"crc32 = 0x{crc:08X} (= {crc})",
-                f"{crc} % {nd} = {crc % nd} (resto)",
-                f"G = 1 + {crc % nd} = G{g}",
-            ]
-        elif idx < 4:
-            # Demais chaves: a mesma conta em uma linha.
-            lines.append(f"{k}: resto {crc % nd} -> G{g}")
-    if len(keys) > 4:
-        lines.append(f"... +{len(keys) - 4} chaves")
-    touched = sorted(set(groups))
-    lines.append("")
-    if len(touched) > 1:
-        lines.append(f"cross-group {touched}: uma copia por grupo")
-    else:
-        lines.append(f"single-group G{touched[0] if touched else snap['group_id']}")
+        lines += [f"chave = {k}", f"crc32 = 0x{crc:08X} (= {crc})",
+                  f"{crc} % {nd} = G{key_to_group(k, nd)}"]
+    lines += ["", f"um grupo so: G{snap['group_id']}"]
     return "\n".join(lines)
 
 

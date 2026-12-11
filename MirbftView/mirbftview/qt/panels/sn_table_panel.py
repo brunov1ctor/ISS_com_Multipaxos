@@ -42,7 +42,7 @@ class SnTablePanel(QWidget):
         self._timer.start()
 
     def minimumSizeHint(self):
-        rows = max(len([g for g in self.sim.groups if g.id != 0]), 1)
+        rows = max(len(self.sim.groups), 1)
         return QSize(_LABEL_W + _PHASE_W + 2 * (_CHIP_W + _GAP) + 24, 36 + rows * (_CHIP_H + 6) + 8)
 
     @staticmethod
@@ -66,7 +66,7 @@ class SnTablePanel(QWidget):
         p.drawText(QRectF(10, 21, w - 20, 12), Qt.AlignLeft,
                    "SN novo = instância aberta (antes do PREPARE e do corte)")
 
-        groups = [g for g in sim.groups if g.id != 0]
+        groups = list(sim.groups)
         if not groups or not sim.sn_history:
             p.setPen(QColor(C["text3"]))
             p.drawText(QRectF(10, 44, w - 20, 16), Qt.AlignLeft, "Aguardando início...")

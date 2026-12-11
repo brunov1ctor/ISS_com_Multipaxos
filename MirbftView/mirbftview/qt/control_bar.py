@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QPushButton, QLabel, QSlider, QSizePolicy,
     QMenu, QWidgetAction, QCheckBox
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QTimer
 
 from mirbftview.qt.theme import C
 from mirbftview.qt.simulation import Simulation, Phase
@@ -35,6 +35,10 @@ class ControlBar(QWidget):
 
         self._btn_play = self._make_btn("\u25b6 Iniciar", "primary", self._toggle_play)
         layout.addWidget(self._btn_play)
+        # O engine também pausa sozinho (fim de cenário): o botão acompanha.
+        self._sync = QTimer(self)
+        self._sync.timeout.connect(self._sync_play)
+        self._sync.start(250)
         self._btn_next = self._make_btn("\u23ed Pr\u00f3ximo", None, self._next)
         layout.addWidget(self._btn_next)
         self._btn_reset = self._make_btn("\u21ba Reset", None, self._reset)
@@ -96,6 +100,24 @@ class ControlBar(QWidget):
             self._btn_play.setText("\u25b6 Retomar")
             self._mode_lbl.setText("PAUSADO")
 
+    FIM_MS = 4000   # tempo para ver o estado final antes do Reset automático
+
+    def _sync_play(self):
+        if self.sim.paused and self._btn_play.text() == "⏸ Pausar":
+            self._btn_play.setText("▶ Retomar")
+            self._mode_lbl.setText("PAUSADO")
+        if self.sim.scenario_ended and not getattr(self, "_fim_agendado", False):
+            # Fim do cenário: mostra o estado final e depois faz o mesmo que o botão Reset.
+            self._fim_agendado = True
+            self._mode_lbl.setText("Fim do cenário: Reset em 4 s")
+            QTimer.singleShot(self.FIM_MS, self._reset_fim)
+
+    def _reset_fim(self):
+        self._fim_agendado = False
+        if self.sim.scenario_ended:
+            self._reset()
+            self._mode_lbl.setText("Cenário concluído")
+
     def _next(self):
         if self.sim.phase in (Phase.IDLE, Phase.DONE):
             self.sim.start()
@@ -128,13 +150,12 @@ class ControlBar(QWidget):
         )
         scenarios = [
             ("single_request", "Uma mensagem por vez (didatico)",
-             "Envia UM pedido por vez: o proximo so sai depois que o\n"
-             "cliente recebeu a resposta do anterior. Assim cada batch\n"
-             "tem 1 pedido (como o Go com pouca carga). Sem este modo,\n"
-             "pedidos chegam enquanto a instancia do grupo ainda esta em\n"
-             "consenso e saem JUNTOS no proximo batch. O tipo de cada\n"
-             "pedido (single-group GET ou cross-group TX) vem do\n"
-             "CrossOpRatio e do CrossOpGroupWeights da Configuracao."),
+             "Duas rodadas em G0, uma mensagem por vez:\n"
+             "1) um cliente manda put; so o SN 0 de G0 anda ate a resposta;\n"
+             "2) G0 para e os outros grupos decidem os seus SNs (vazios);\n"
+             "3) o cliente manda get da mesma chave; so o SN 4 anda. O SN 4\n"
+             "so e entregue porque os SNs menores dos outros grupos ja foram.\n"
+             "Na resposta do get a simulacao pausa. Nao precisa de overload."),
             ("timeout", "Timeout / Retransmissao",
              "No 2o lote proposto, simula o lider nao recebendo quorum\n"
              "de ACCEPTED a tempo e retransmitindo o ACCEPT (acceptRtxEvery\n"
@@ -150,11 +171,6 @@ class ControlBar(QWidget):
              "TODOS os seus grupos. Os outros grupos seguem decidindo, mas\n"
              "so os nos fora do grupo parado seguem entregando.\n"
              "Queda de seguidor nao para o grupo."),
-            ("cross_group", "Forcar cross-group",
-             "Forca toda nova requisicao a ser cross-group (tocar 2 grupos\n"
-             "distintos), em vez de sortear aleatoriamente pela taxa\n"
-             "configurada (cross_op_pct). Util para ver sempre o fluxo\n"
-             "completo da cross-op (copias, POS, entrega na maior posicao)."),
             ("checkpoint_force", "Checkpoint a cada commit",
              "Forca um CHECKPOINT depois de toda unica decisao, em vez de\n"
              "esperar o intervalo normal (checkpoint_interval dividido\n"
@@ -165,9 +181,9 @@ class ControlBar(QWidget):
              "um checkpoint so permite truncar o log do grupo -- nao troca\n"
              "lider nem redistribui buckets (grupos sao estaticos)."),
             ("commit_atrasado", "Ordem global: COMMIT atrasado",
-             "Envia sozinho put x / put y / get x / get y em dois grupos (G1 e G3)\n"
-             "e atrasa o 1o COMMIT de G3 para um no que esta nos dois (Node 1).\n"
-             "O Node 1 espera o SN de G3 antes de aplicar get x, e os nos 0 e 1\n"
+             "Envia sozinho put x / put y / get x / get y em dois grupos (G0 e G2)\n"
+             "e atrasa o 1o COMMIT de G2 para um no que esta nos dois (Node 1).\n"
+             "O Node 1 espera o SN de G2 antes de aplicar get x, e os nos 0 e 1\n"
              "aplicam na mesma ordem (ordem global).\n"
              "Clique nos nos para comparar. De Reset para ver desde o inicio."),
             ("batch_resurrect", "Batch Resurrect",
@@ -177,11 +193,23 @@ class ControlBar(QWidget):
              "fila do bucket as requisicoes ja cortadas em lote mas ainda\n"
              "nao decididas, para serem re-propostas depois."),
         ]
+        boxes = {}
+
+        def toggle(checked, k, lbl):
+            self.sim.set_scenario(k, checked, lbl)
+            if checked:  # só um cenário marcado por vez
+                for other, b in boxes.items():
+                    if other != k and b.isChecked():
+                        b.blockSignals(True)
+                        b.setChecked(False)
+                        b.blockSignals(False)
+
         for key, label, tooltip in scenarios:
             cb = QCheckBox(label)
             cb.setChecked(self.sim.get_scenario(key))
             cb.setToolTip(tooltip)
-            cb.toggled.connect(lambda checked, k=key, lbl=label: self.sim.set_scenario(k, checked, lbl))
+            cb.toggled.connect(lambda checked, k=key, lbl=label: toggle(checked, k, lbl))
+            boxes[key] = cb
             action = QWidgetAction(menu)
             action.setDefaultWidget(cb)
             menu.addAction(action)

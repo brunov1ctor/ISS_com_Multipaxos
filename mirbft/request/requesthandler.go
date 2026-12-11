@@ -18,9 +18,6 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/membership"
-	"github.com/hyperledger-labs/mirbft/messenger"
 	pb "github.com/hyperledger-labs/mirbft/protobufs"
 	"github.com/hyperledger-labs/mirbft/tracing"
 )
@@ -34,46 +31,6 @@ func handlerThreadIndex(clientID int32, clientSn int32, threads int) int {
 	// Hash simples: combina clientId e clientSn para distribuir melhor
 	hash := uint32(clientID)*31 + uint32(clientSn)
 	return int(hash % uint32(threads))
-}
-
-// ForwardRequestToNodes envia request para nós específicos (usado para cross-op)
-// Usa conexões gRPC existentes (mesma infraestrutura do client)
-func ForwardRequestToNodes(req *pb.ClientRequest, nodeIDs []int32) {
-	// Garante RequestId nunca é nil
-	rid := req.GetRequestId()
-	if rid == nil {
-		fmt.Printf("[FORWARD][ERROR] Request with nil RequestId, dropping\n")
-		return
-	}
-	
-	fmt.Printf("[FORWARD] Sending request clientId=%d clientSn=%d to nodes %v\n", 
-		rid.GetClientId(), rid.GetClientSn(), nodeIDs)
-	
-	for _, nodeID := range nodeIDs {
-		if nodeID == membership.OwnID {
-			// Local: adiciona ao bucket
-			fmt.Printf("[FORWARD] Local node %d: adding to bucket\n", nodeID)
-			if config.Config.RequestHandlerThreads > 0 {
-				idx := handlerThreadIndex(rid.GetClientId(), rid.GetClientSn(), config.Config.RequestHandlerThreads)
-				requestInputChannels[idx] <- req
-			} else {
-				AddReqMsg(req)
-			}
-		} else {
-			// ✅ CORREÇÃO: Envia via gRPC usando infraestrutura existente
-			fmt.Printf("[FORWARD] Remote node %d: sending via gRPC\n", nodeID)
-			pm := &pb.ProtocolMessage{
-				SenderId: membership.OwnID,
-				Sn:       -1,
-				Msg: &pb.ProtocolMessage_GroupForward{
-					GroupForward: &pb.GroupForward{
-						Req: req,
-					},
-				},
-			}
-			messenger.EnqueueMsg(pm, nodeID)
-		}
-	}
 }
 
 // HandleRequest processa request do cliente

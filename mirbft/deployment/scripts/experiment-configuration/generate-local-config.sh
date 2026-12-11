@@ -100,22 +100,6 @@ segmentLengths="16"         # [entries] (Single policy overrides this to singleL
 viewChangeTimeouts="60000"  # [ms]
 drain_time_ms="60000"       # [ms]  Should be >= viewChangeTimeout to allow all responses to arrive
 nodeToLeaderRatios="1"      # How many nodes are initally leaders, set to 1 to have initially all nodes in the leaderset
-crossOpBatchBytesList="32768"  # [bytes] Max size of a cross-op consensus batch (CrossOpBatchMaxBytes). Space-separated list to sweep.
-crossOpRatios="5 10 20 50 75"  # [%] Percentage of client requests that are cross-group (TX), written directly into
-                                # each generated config-$exp.yml's CrossOpRatio field. Space-separated list to sweep.
-                                # "20" is the baseline used for orderers the sweep doesn't apply to -- see
-                                # crossOpRatioOrderers/skip() below.
-                                # The payload pattern itself is built in createPayload() (client.go):
-                                # single-group -> "GET K{seqNr:08d}", cross-group -> "TX K{key1},K{key2},...",
-                                # with the number of keys (= groups touched) picked per crossOpGroupWeightsList below.
-                                # Example, request number 5: "GET K00000005" (single-group) or
-                                # "TX K00000005,K00001005" (cross-group touching 2 groups, keys 1000 apart).
-crossOpGroupWeightsList="2:100"  # "groups:weight,groups:weight,..." entries, space-separated list to sweep.
-                                # Controls how many distinct groups a cross-op touches (CrossOpGroupWeights field):
-                                # e.g. "2:70,3:25,4:5" means 70% of cross-ops touch 2 groups, 25% touch 3, 5% touch 4.
-                                # Default "2:100" keeps every cross-op at exactly 2 groups (pre-existing behavior);
-                                # this list is not currently varied by the main sweep -- reserved for isolated
-                                # follow-up experiments mixing group counts.
 
 # batctimeout = minBatchTimeout, if maxLeaders/batchrate < minBatchTimeout
 #               maxBatchTimeout, if maxLeaders/batchrate > maxBatchTimeout
@@ -124,12 +108,6 @@ crossOpGroupWeightsList="2:100"  # "groups:weight,groups:weight,..." entries, sp
 #             = numPeers, otherwise
 
 # Used to skip certain parameter combinations.
-#
-# crossOpRatioOrderers is a filter, not a sweep parameter: only these orderers get tested across
-# the full crossOpRatios list; every other orderer only runs at the "20" baseline. Avoids wasting
-# runs on protocols that don't read GroupId/TouchedGroups (PBFT/HotStuff/Raft), where the ratio
-# has no effect anyway.
-crossOpRatioOrderers="MultiPaxosMulticast MultiPaxos"
 
 function skip() {
   if [ "$numFailures" -gt 0 ]; then
@@ -144,18 +122,6 @@ function skip() {
     # this pass's permanent quorum loss they'd just hang for the full experiment duration. Restrict
     # the failover pass to the two orderers that actually have the recovery.
     if [ "$orderer" != "MultiPaxos" ] && [ "$orderer" != "MultiPaxosMulticast" ]; then
-      return 0 # skip
-    fi
-  fi
-  if [ "$crossOpRatio" != "20" ]; then
-    local relevant=false
-    for o in $crossOpRatioOrderers; do
-      if [ "$orderer" = "$o" ]; then
-        relevant=true
-        break
-      fi
-    done
-    if ! $relevant; then
       return 0 # skip
     fi
   fi
@@ -384,13 +350,6 @@ dplLines() {
 config() {
   cat config-file-templates/mir-modular.yml | sed "s/LOGGINGLEVEL/$loggingLevel/ ; s/ORDERER/$orderer/ ; s/CHECKPOINTER/$cpt/ ; s/FAILURES/$numFailures/ ; s/PRIORITYCONNECTIONS/$numConnections/ ; s/VIEWCHANGETIMEOUT/$viewChangeTimeout/ ; s/CRASHTIMING/$crashTiming/ ; s/LEADERPOLICY/$leaderPolicy/ ; s/EPOCH/$epoch/ ; s/SEGMENTLENGTH/$segmentLength/ ; s/WATERMARK/$watermark/ ; s/BUCKETS/$numBuckets/ ; s/BATCHSIZE/$batchsize/ ; s/PAYLOAD/$payloadSize/ ; s/BATCHTIMEOUT/$batchtimeout/ ; s/THROUGHPUTCAP/$throughputCap/ ; s/MSGBATCHPERIOD/$msgBatchPeriod/ ; s/CLIENTS/$instances/ ; s/REQUESTS/$requests/ ; s/DURATION/$((duration * 1000))/ ; s/REQUESTRATE/$rate/ ; s/HARDRATELIMIT/$hardRateLimit/ ; s/DRAINTIME/$drain_time_ms/ ; s/BATCHVERIFIER/$batchVerifier/ ; s/REQUESTHANDLERTHREADS/$requestHandlers/ ; s/REQUESTINPUTBUFFER/$requestBufferSize/ ; s/AUTH/$auth/ ; s/VERIFYEARLY/$verifyEarly/ ; s/RANDOMSEED/$randomNumber/ ; s/FAULTY/false/ ; s/NLR/$nlr/" > $exp_data_dir/config/config-$exp.yml
   cat config-file-templates/mir-modular.yml | sed "s/LOGGINGLEVEL/$loggingLevel/ ; s/ORDERER/$orderer/ ; s/CHECKPOINTER/$cpt/ ; s/FAILURES/$numFailures/ ; s/PRIORITYCONNECTIONS/$numConnections/ ; s/VIEWCHANGETIMEOUT/$viewChangeTimeout/ ; s/CRASHTIMING/$crashTiming/ ; s/LEADERPOLICY/$leaderPolicy/ ; s/EPOCH/$epoch/ ; s/SEGMENTLENGTH/$segmentLength/ ; s/WATERMARK/$watermark/ ; s/BUCKETS/$numBuckets/ ; s/BATCHSIZE/$batchsize/ ; s/PAYLOAD/$payloadSize/ ; s/BATCHTIMEOUT/$batchtimeout/ ; s/THROUGHPUTCAP/$throughputCap/ ; s/MSGBATCHPERIOD/$msgBatchPeriod/ ; s/CLIENTS/$instances/ ; s/REQUESTS/$requests/ ; s/DURATION/$((duration * 1000))/ ; s/REQUESTRATE/$rate/ ; s/HARDRATELIMIT/$hardRateLimit/ ; s/DRAINTIME/$drain_time_ms/ ; s/BATCHVERIFIER/$batchVerifier/ ; s/REQUESTHANDLERTHREADS/$requestHandlers/ ; s/REQUESTINPUTBUFFER/$requestBufferSize/ ; s/AUTH/$auth/ ; s/VERIFYEARLY/$verifyEarly/ ; s/RANDOMSEED/$randomNumber/ ; s/FAULTY/true/ ; s/NLR/$nlr/" > $exp_data_dir/config/config-$exp-faulty.yml
-
-  # Overrides pontuais, só nos arquivos gerados por este script (o template
-  # mir-modular.yml continua com valores literais/default, intocado para os
-  # outros geradores que não fazem esse sweep).
-  sed -i "s#CrossOpBatchMaxBytes: 32768#CrossOpBatchMaxBytes: $crossOpBatchBytes#" $exp_data_dir/config/config-$exp.yml $exp_data_dir/config/config-$exp-faulty.yml
-  sed -i "s#CrossOpRatio: CROSSOPRATIO#CrossOpRatio: $crossOpRatio#" $exp_data_dir/config/config-$exp.yml $exp_data_dir/config/config-$exp-faulty.yml
-  sed -i "s#CrossOpGroupWeights: \"2:100\"#CrossOpGroupWeights: \"$crossOpGroupWeights\"#" $exp_data_dir/config/config-$exp.yml $exp_data_dir/config/config-$exp-faulty.yml
 }
 
 csvLine() {
@@ -504,9 +463,6 @@ function generateCombinations() {
                                   for batchVerifier in $batchVerifiers; do
                                     for requestHandlers in $requestHandlerThreadNums; do
                                       for requestBufferSize in $requestBufferSizes; do
-                                        for crossOpBatchBytes in $crossOpBatchBytesList; do
-                                        for crossOpGroupWeights in $crossOpGroupWeightsList; do
-                                        for crossOpRatio in $crossOpRatios; do
                                         for orderer in $orderers; do
                                           for cpt in $checkpointers; do
                                             for auth in $auths; do
@@ -626,9 +582,6 @@ function generateCombinations() {
                                         done
                                         done
                                       done
-                                    done
-                                  done
-                                  done
                                   done
                                 done
                               done

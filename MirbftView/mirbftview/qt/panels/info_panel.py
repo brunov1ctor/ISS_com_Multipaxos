@@ -19,7 +19,7 @@ _PHASE_DESCRIPTIONS = {
     Phase.ACCEPT: "Lideres propoem o pacote para votacao",
     Phase.ACCEPTED: "Membros aceitam a proposta",
     Phase.COMMIT: "Decisao final — pedido confirmado!",
-    Phase.COMMIT_NOTIFY: "Proxy responde ao cliente",
+    Phase.COMMIT_NOTIFY: "Lote entra no log (resposta sai na entrega em ordem)",
     Phase.CHECKPOINT: "Salvando progresso (checkpoint)",
     Phase.VIEW_CHANGE: "Lider caiu — elegendo substituto",
     Phase.RETRANSMIT: "Timeout — retransmitindo mensagem",
@@ -138,14 +138,13 @@ class InfoPanel(QWidget):
         if req.kind == "instance" and phase == Phase.BATCH_CUT and getattr(req, "_waiting", False):
             phase_name = "Esperando pedidos"
         color = req.color if req.color else C["text"]
-        cross = " [cross]" if req.is_cross_group else ""
         key = group_id if req.kind == "instance" else ("r", req.client_id, req.client_sn)
         is_open = key in self._expanded
         if req.kind == "instance":
             n = len(req.members)
-            title = f"G{group_id} SN{req.sn} | N{req.leader} | {phase_name}{cross}" + (f" | {n} ped." if n else "")
+            title = f"G{group_id} SN{req.sn} | N{req.leader} | {phase_name}" + (f" | {n} ped." if n else "")
         else:
-            title = f"Pedido c{req.client_id}#{req.client_sn} | proxy N{req.proxy_node} | {phase_name}{cross}"
+            title = f"Pedido c{req.client_id}#{req.client_sn} | proxy N{req.proxy_node} | {phase_name}"
 
         widget = QWidget()
         widget.setAttribute(Qt.WA_TranslucentBackground)

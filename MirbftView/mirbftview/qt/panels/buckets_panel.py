@@ -10,7 +10,7 @@ from PySide6.QtGui import (
 from mirbftview.qt.theme import C
 from mirbftview.qt.canvas._constants import GROUP_COLORS
 from mirbftview.qt.panels._helpers import command_summary
-from mirbftview.engine.phases import BUCKET_ENTER_TICKS, BUCKET_LEAVE_TICKS, CROSS_PULSE_TICKS, TICKS_PER_SEC
+from mirbftview.engine.phases import BUCKET_ENTER_TICKS, BUCKET_LEAVE_TICKS, TICKS_PER_SEC
 from mirbftview.qt.simulation import Simulation, Phase
 
 
@@ -216,7 +216,7 @@ class BucketsPanel(QWidget):
         nid = node.id
         owner = self.sim.epoch_mgr.bucket_owner(i)
         # O nó tem TODOS os buckets na memória, mas só recebe pedidos dos grupos dele.
-        member = 0 < owner < len(self.sim.groups) and nid in self.sim.groups[owner].members
+        member = 0 <= owner < len(self.sim.groups) and nid in self.sim.groups[owner].members
 
         p.save()
         if not member:
@@ -249,15 +249,14 @@ class BucketsPanel(QWidget):
         y0 = rect.bottom() - chip_h - 4
         born = self.sim.bucket_born
         meta_of = self.sim.bucket_meta
-        cross_col = QColor("#FF3DF2")
 
         avail = rect.width() - 10 - 14
         cap = rect.width() - 10 if len(contents) == 1 else avail / 2 - chip_gap
 
         def chip_text(label):
-            # comando do pedido numa linha (\u2026 se n\u00e3o couber); cross-op ganha uma estrela
+            # comando do pedido numa linha (\u2026 se n\u00e3o couber)
             m = meta_of.get(label, {})
-            t = ("\u2605" if m.get("cross") else "") + (command_summary(m.get("payload") or "") or label)
+            t = command_summary(m.get("payload") or "") or label
             return fm.elidedText(t, Qt.ElideRight, int(cap - 6))
 
         # Quais pastilhas cabem (largura de cada uma = largura do texto)
@@ -279,20 +278,18 @@ class BucketsPanel(QWidget):
             if 0 <= t < 1:
                 pulse = max(pulse, 1 - t)
 
-        # Contador do BatchTimeout ao lado do badge: só na visão do LÍDER do grupo dono, enquanto
-        # o CutBatch espera pedidos (some quando o batch é cortado) -- E só quando tem pelo
-        # menos 1 pedido de verdade na fila (_wait_queued > 0). Sem isso, com bucket vazio, o
-        # relógio ficava rodando e resetando pra sempre (nunca corta nada mesmo), dando a
-        # impressão enganosa de que algo estava prestes a acontecer.
-        inst = self.sim.instances.get(owner)
-        if (member and inst is not None and inst.leader == nid and inst.phase == Phase.BATCH_CUT
-                and getattr(inst, "_waiting", False) and getattr(inst, "_wait_queued", 0) > 0):
+        # Contador do BatchTimeout: na visão do líder do grupo dono, enquanto o CutBatch espera.
+        # Vale para qualquer SN aberto da janela; com o bucket vazio, ao zerar sai um NOP.
+        inst = next((e["inst"] for e in self.sim.sn_history.get(owner, [])
+                     if e["inst"].leader == nid and e["inst"].phase == Phase.BATCH_CUT
+                     and getattr(e["inst"], "_waiting", False)), None)
+        if member and inst is not None:
             limit = getattr(inst, "_wait_limit", 0) or 1
             left = max(limit - getattr(inst, "_wait_elapsed", 0.0), 0) / TICKS_PER_SEC
             p.setPen(QColor(C["gold"]))
             p.setFont(QFont("Segoe UI", 6, QFont.Bold))
             p.drawText(QRectF(rect.x() + 22, rect.y() + 2, rect.width() - 22 - 22, 14),
-                       Qt.AlignRight | Qt.AlignVCenter, f"⏱ {left:0.0f}s")
+                       Qt.AlignRight | Qt.AlignVCenter, f"{left:0.0f}s")
 
         # Quantos pedidos na fila DESTE nó
         if contents:
@@ -306,13 +303,12 @@ class BucketsPanel(QWidget):
             p.drawText(QRectF(cx - r, cy - r, r * 2, r * 2), Qt.AlignCenter, str(len(contents)))
 
             # Pedidos como pastilhas COM O COMANDO, na ordem em que CHEGARAM A ESTE
-            # NÓ, na cor do pedido; cross-ops em magenta com estrela. Ao entrar, a pastilha cai
+            # NÓ, na cor do pedido. Ao entrar, a pastilha cai
             # de cima, cresce e ganha um anel.
             xk = x0
             for label in shown:
                 meta = meta_of.get(label, {})
-                is_cross = bool(meta.get("cross"))
-                col = QColor(cross_col if is_cross else (meta.get("color") or gc))
+                col = QColor(meta.get("color") or gc)
                 t = min(max((now - born.get((nid, i, label), -9999)) / BUCKET_ENTER_TICKS, 0.0), 1.0)
                 e = 1 - (1 - t) ** 3                      # ease-out
                 cw_ = fm.horizontalAdvance(chip_text(label)) + 6
@@ -321,12 +317,12 @@ class BucketsPanel(QWidget):
                 sc = 0.4 + 0.6 * e
                 rc = QRectF(ccx - cw_ * sc / 2, ccy - chip_h * sc / 2, cw_ * sc, chip_h * sc)
                 col.setAlpha(int(110 + 130 * e))
-                p.setPen(QPen(QColor(255, 255, 255, 190), 1.2) if is_cross else Qt.NoPen)
+                p.setPen(Qt.NoPen)
                 p.setBrush(col)
                 p.drawRoundedRect(rc, 3, 3)
                 if e > 0.6:
                     p.setFont(chip_font)
-                    p.setPen(QColor(255, 255, 255) if is_cross else QColor(10, 14, 24))
+                    p.setPen(QColor(10, 14, 24))
                     p.drawText(rc, Qt.AlignCenter, chip_text(label))
                 if t < 1:
                     ring = QColor(col)
@@ -359,24 +355,6 @@ class BucketsPanel(QWidget):
             p.setBrush(col)
             p.drawRoundedRect(QRectF(ccx - chip_w * sc / 2, ccy - chip_h * sc / 2,
                                      chip_w * sc, chip_h * sc), 2, 2)
-
-        # Chegada de cross-op NESTE nó: anéis magenta pulsantes ao redor da célula
-        born_x = self.sim.cross_pulse.get((nid, i))
-        if born_x is not None and 0 <= now - born_x < CROSS_PULSE_TICKS:
-            t = (now - born_x) / CROSS_PULSE_TICKS
-            for k in range(2):
-                ph = (t * 3 + k * 0.5) % 1.0
-                ring = QColor("#FF3DF2")
-                ring.setAlpha(int(240 * (1 - t) * (1 - ph)))
-                grow = 1 + 9 * ph
-                rp = QPainterPath()
-                rp.addRoundedRect(rect.adjusted(-grow, -grow, grow, grow), 8, 8)
-                p.setPen(QPen(ring, 2.4))
-                p.setBrush(Qt.NoBrush)
-                p.drawPath(rp)
-            tint = QColor("#FF3DF2")
-            tint.setAlpha(int(70 * (1 - t) * (0.5 + 0.5 * math.sin(t * 6 * math.pi))))
-            p.fillPath(path, tint)
 
         # Brilho da célula: dourado quando entra pedido NESTE nó, verde quando ele corta o batch
         for ev in self.sim.visual_events:
@@ -477,7 +455,7 @@ class BucketsPanel(QWidget):
         owner = em.bucket_owner(bid)
         ng = em.bucket_stride
         mine = em.buckets_of_group(owner)
-        member = 0 < owner < len(sim.groups) and nid in sim.groups[owner].members
+        member = 0 <= owner < len(sim.groups) and nid in sim.groups[owner].members
 
         lines = [f"Bucket {bid} no {node.name if node else nid} - dono: G{owner}"]
         if not member:

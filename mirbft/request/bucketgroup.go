@@ -97,97 +97,22 @@ func (bg *BucketGroup) CutBatch(size int, timeout time.Duration) *Batch {
 		return &newBatch
 	}
 
-	// ========== CSMR BATCH SCHEDULER (demand-aware, no fixed ratio) ==========
-	// Every round packs whatever is actually ready of both kinds instead of picking
-	// one kind per round: cross-ops are collected first (never delayed waiting on
-	// single-group), then any remaining batch capacity is topped up with single-group
-	// requests already sitting in the buckets (no additional wait). Only when there is
-	// no cross-op ready at all does the round fall back to the original behaviour of
-	// waiting (with timeout) for single-group requests to accumulate.
-	if groupMembersGetter != nil {
-		// Collect ALL available cross-ops, capped by byte budget (one consensus round for many).
-		type crossEntry struct {
-			req    *Request
-			bucket *Bucket
-		}
-		var allCross []crossEntry
-		for _, b := range bg.buckets {
-			for _, cop := range b.FindAllCrossOps() {
-				allCross = append(allCross, crossEntry{req: cop, bucket: b})
-			}
-		}
-		if len(allCross) > 0 {
-			// Adaptive cap: limit by total payload size to avoid
-			// oversized ACCEPT messages that exceed gRPC buffers.
-			// ~600 bytes per cross-op, cap at ~32KB total.
-			maxBatchBytes := config.Config.CrossOpBatchMaxBytes
-			totalBytes := 0
-			for _, entry := range allCross {
-				reqBytes := len(entry.req.Msg.Payload) + 128 // payload + protobuf overhead
-				if totalBytes+reqBytes > maxBatchBytes && len(newBatch.Requests) > 0 {
-					break
-				}
-				entry.bucket.RemoveNoLock(entry.req)
-				newBatch.Requests = append(newBatch.Requests, entry.req)
-				totalBytes += reqBytes
-			}
-		}
+	bg.waitForRequestsLocked(size, timeout-time.Duration(alreadyWaited)*time.Nanosecond)
 
-		if len(newBatch.Requests) > 0 {
-			// We already have cross-ops: top up with single-group requests that are
-			// immediately available, WITHOUT waiting -- so this round doesn't discard
-			// capacity that single-group backlog could have used, but a cross-op is
-			// also never held up waiting for single-group to accumulate.
-			bg.totalRequests = int32(bg.CountRequests())
-			remaining := size - len(newBatch.Requests)
-			for _, b := range bg.buckets {
-				if remaining <= 0 {
-					break
-				}
-				before := len(newBatch.Requests)
-				newBatch.Requests = b.RemoveFirstSingleGroup(remaining, newBatch.Requests)
-				remaining -= len(newBatch.Requests) - before
-			}
-		} else {
-			// No cross-op ready: wait for single-group requests (original behaviour).
-			bg.waitForRequestsLocked(size, timeout-time.Duration(alreadyWaited)*time.Nanosecond)
-
-			var initCut = 0
-			if size <= int(bg.totalRequests) {
-				initCut = size / len(bg.buckets)
-			} else {
-				initCut = int(bg.totalRequests) / len(bg.buckets)
-			}
-			for _, b := range bg.buckets {
-				newBatch.Requests = b.RemoveFirstSingleGroup(initCut, newBatch.Requests)
-			}
-			for _, b := range bg.buckets {
-				if len(newBatch.Requests) < size {
-					newBatch.Requests = b.RemoveFirstSingleGroup(size-len(newBatch.Requests), newBatch.Requests)
-				} else {
-					break
-				}
-			}
-		}
+	var initCut = 0
+	if size <= int(bg.totalRequests) {
+		initCut = size / len(bg.buckets)
 	} else {
-		// Non-multicast (PBFT/Raft/HotStuff): normal wait + FIFO
-		bg.waitForRequestsLocked(size, timeout-time.Duration(alreadyWaited)*time.Nanosecond)
-
-		var initCut = 0
-		if size <= int(bg.totalRequests) {
-			initCut = size / len(bg.buckets)
+		initCut = int(bg.totalRequests) / len(bg.buckets)
+	}
+	for _, b := range bg.buckets {
+		newBatch.Requests = b.RemoveFirst(initCut, newBatch.Requests)
+	}
+	for _, b := range bg.buckets {
+		if len(newBatch.Requests) < size {
+			newBatch.Requests = b.RemoveFirst(size-len(newBatch.Requests), newBatch.Requests)
 		} else {
-			initCut = int(bg.totalRequests) / len(bg.buckets)
-		}
-		for _, b := range bg.buckets {
-			newBatch.Requests = b.RemoveFirst(initCut, newBatch.Requests)
-		}
-		for _, b := range bg.buckets {
-			if len(newBatch.Requests) < size {
-				newBatch.Requests = b.RemoveFirst(size-len(newBatch.Requests), newBatch.Requests)
-			} else {
-				break
-			}
+			break
 		}
 	}
 
@@ -297,19 +222,6 @@ func (bg *BucketGroup) RequestAdded() {
 	}
 }
 
-// RequestAddedCrossOp wakes up CutBatch immediately when a cross-op arrives.
-// Cross-ops must be proposed ASAP (batch of 1, no accumulation needed).
-func (bg *BucketGroup) RequestAddedCrossOp() {
-	atomic.AddInt32(&bg.totalRequests, 1)
-
-	// Wake up CutBatch immediately regardless of threshold
-	if bg.timer != nil {
-		if bg.timer.Stop() {
-			bg.batchTrigger <- struct{}{}
-		}
-	}
-}
-
 // Counts all requests in all buckets.
 // Only makes sense if the buckets are locked.
 func (bg *BucketGroup) CountRequests() int {
@@ -369,9 +281,8 @@ func (bg *BucketGroup) CutBatchFromBucket(bucketID int, size int, timeout time.D
 		targetBucket.Lock()
 	}
 	
-	// Cut batch from this bucket only (single-group only, leave cross-ops for separate handling)
 	newBatch := Batch{Requests: make([]*Request, 0, size)}
-	newBatch.Requests = targetBucket.RemoveFirstSingleGroup(size, newBatch.Requests)
+	newBatch.Requests = targetBucket.RemoveFirst(size, newBatch.Requests)
 	
 	targetBucket.Unlock()
 	return &newBatch

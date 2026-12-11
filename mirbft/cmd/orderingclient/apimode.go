@@ -22,7 +22,7 @@ func printTopLevelHelp() {
    orderingclient <config_file> <discovery_addr:port> <out_file_prefix> [profiler_output_prefix]
 
    Conecta, espera a 1a atribuição de bucket e começa a mandar tráfego sintético sozinho,
-   conforme RequestRate/CrossOpRatio/ClientRunTime etc. do config.yml. Ainda existe por causa
+   conforme RequestRate/ClientRunTime etc. do config.yml. Ainda existe por causa
    dos sweeps automatizados (generate-local-config.sh) e porque "overload" (abaixo) usa esse
    MESMO motor por dentro -- no fluxo normal (deploy só sobe o sistema, fica esperando), você
    usa "overload" em vez de chamar isso direto.
@@ -44,7 +44,7 @@ exemplos (de dentro de um nó já deployado -- config/addr resolvidos sozinhos):
   orderingclient put pedido-42 "dados do pedido"
   orderingclient delete 1 saldo:alice
   orderingclient overload all 30
-  orderingclient overload 1 30 --api 10000 --delete 10   # carga real no G1, 10k chaves, 10% delete
+  orderingclient overload 1 30 --chaves 10000 --delete 10   # carga real no G1, 10k chaves, 10% delete
   orderingclient repl                           # vários comandos, uma conexão só
   orderingclient                                # idem -- "repl" nem precisa ser digitado
 
@@ -71,11 +71,9 @@ comandos:
   delete [groupID] <key>                   -- apaga key (idempotente -- nao e erro apagar
                                             -- chave inexistente). Com/sem groupID: mesma
                                             -- regra de put/get
-  multicast <grupo[,grupo...]> <mensagem>  -- multicast da mensagem para o(s) grupo(s), em
+  multicast <grupo> <mensagem>             -- multicast da mensagem para o grupo, em
                                             -- ordem total global
-  transfer <fromGroup> <fromKey> <toGroup> <toKey> <amount>
-                                            -- move amount de fromKey (fromGroup) pra toKey (toGroup)
-  overload <protocolo|grupo> <duracaoSegundos> [--api <tamanhoConjunto> [--write <pct>]
+  overload <protocolo|grupo> <duracaoSegundos> [--chaves <n> [--write <pct>]
            [--delete <pct>]] [outPrefix]
                                             -- liga o gerador de carga continua por
                                             -- duracaoSegundos. <protocolo|grupo> aceita um nome
@@ -83,16 +81,16 @@ comandos:
                                             -- de confirmacao contra o Orderer do config.yml, OU
                                             -- um numero de grupo (MultiPaxosMulticast) pra pinar
                                             -- toda a carga gerada nesse grupo.
-                                            -- Sem --api: payload sintetico de sempre (GET/TX,
-                                            -- RequestRate/CrossOpRatio do config.yml -- nunca
+                                            -- Sem --chaves: payload sintetico de sempre (GET,
+                                            -- RequestRate do config.yml -- nunca
                                             -- toca o estado real da API).
-                                            -- Com --api <N>: semeia N chaves de verdade
+                                            -- Com --chaves <N>: semeia N chaves de verdade
                                             -- (APIPUT) ANTES de comecar a medir, depois GET
                                             -- (padrao) / PUT (sobrescreve, --write <pct>) /
                                             -- DELETE (--delete <pct>) so sobre essas N chaves
                                             -- ja semeadas -- found=true garantido de verdade.
   repl                                      -- conecta uma vez e fica lendo comando por comando
-                                            -- do terminal (ls/put/get/delete/transfer/overload/
+                                            -- do terminal (ls/put/get/delete/multicast/overload/
                                             -- exit),
                                             -- reaproveitando a mesma conexao -- evita pagar o
                                             -- handshake (discovery + TLS com todo orderer) a
@@ -219,44 +217,19 @@ func dispatchCommand(c *clientlib.Client, cmd string, rest []string) error {
 
 	case "multicast":
 		if len(rest) < 2 {
-			return fmt.Errorf("uso: multicast <grupo[,grupo...]> <mensagem>")
+			return fmt.Errorf("uso: multicast <grupo> <mensagem>")
 		}
-		var groups []uint32
-		for _, g := range strings.Split(rest[0], ",") {
-			gid, err := parseUint32(g)
-			if err != nil {
-				return err
-			}
-			groups = append(groups, gid)
+		gid, err := parseUint32(rest[0])
+		if err != nil {
+			return err
 		}
-		if _, err := c.MulticastGroups(groups, []byte(strings.Join(rest[1:], " "))); err != nil {
+		if _, err := c.Multicast(gid, []byte(strings.Join(rest[1:], " "))); err != nil {
 			return fmt.Errorf("multicast failed: %w", err)
 		}
 		fmt.Println("OK")
 
-	case "transfer":
-		if len(rest) != 5 {
-			return fmt.Errorf("uso: transfer <fromGroup> <fromKey> <toGroup> <toKey> <amount>")
-		}
-		fromGroup, err := parseUint32(rest[0])
-		if err != nil {
-			return err
-		}
-		toGroup, err := parseUint32(rest[2])
-		if err != nil {
-			return err
-		}
-		amount, err := strconv.ParseInt(rest[4], 10, 64)
-		if err != nil {
-			return fmt.Errorf("amount invalido: %v", err)
-		}
-		if err := c.Transfer(fromGroup, rest[1], toGroup, rest[3], amount); err != nil {
-			return fmt.Errorf("transfer failed: %w", err)
-		}
-		fmt.Println("OK")
-
 	default:
-		return fmt.Errorf("comando desconhecido: %q (use ls/put/get/delete/multicast/transfer/overload/help)", cmd)
+		return fmt.Errorf("comando desconhecido: %q (use ls/put/get/delete/multicast/overload/help)", cmd)
 	}
 	return nil
 }
@@ -302,7 +275,7 @@ func runREPL(configFile, discoveryAddr string) {
 	}
 	defer c.Close()
 
-	fmt.Println("orderingclient repl -- conectado. Comandos: ls / put / get / delete / multicast / transfer / overload / exit")
+	fmt.Println("orderingclient repl -- conectado. Comandos: ls / put / get / delete / multicast / overload / exit")
 	scanner := bufio.NewScanner(os.Stdin)
 	for {
 		fmt.Print("> ")
@@ -345,7 +318,7 @@ var ordererAliases = map[string]string{
 func runOverload(configFile, discoveryAddr string, rest []string) error {
 	if len(rest) < 2 {
 		return fmt.Errorf("uso: overload <protocolo|grupo> <duracaoSegundos> " +
-			"[--api <tamanhoConjunto> [--write <pct>] [--delete <pct>]] [outPrefix]")
+			"[--chaves <n> [--write <pct>] [--delete <pct>]] [outPrefix]")
 	}
 	target := rest[0]
 	durationSec, err := strconv.ParseFloat(rest[1], 64)
@@ -353,7 +326,7 @@ func runOverload(configFile, discoveryAddr string, rest []string) error {
 		return fmt.Errorf("duração inválida: %s", rest[1])
 	}
 
-	// Flags (--api/--write/--delete) e o outPrefix posicional opcional podem vir em qualquer
+	// Flags (--chaves/--write/--delete) e o outPrefix posicional opcional podem vir em qualquer
 	// ordem depois de <protocolo|grupo> <duração> -- escaneia o resto procurando as flags
 	// conhecidas; o que sobrar (no máximo 1 token) é o outPrefix.
 	apiWorkingSet := 0
@@ -362,13 +335,13 @@ func runOverload(configFile, discoveryAddr string, rest []string) error {
 	var positional []string
 	for i := 2; i < len(rest); i++ {
 		switch rest[i] {
-		case "--api":
+		case "--chaves":
 			if i+1 >= len(rest) {
-				return fmt.Errorf("--api precisa de um tamanho de conjunto (ex.: --api 10000)")
+				return fmt.Errorf("--chaves precisa de um tamanho de conjunto (ex.: --chaves 10000)")
 			}
 			apiWorkingSet, err = strconv.Atoi(rest[i+1])
 			if err != nil || apiWorkingSet <= 0 {
-				return fmt.Errorf("tamanho de conjunto inválido pra --api: %s", rest[i+1])
+				return fmt.Errorf("tamanho de conjunto inválido pra --chaves: %s", rest[i+1])
 			}
 			i++
 		case "--write":
@@ -397,7 +370,7 @@ func runOverload(configFile, discoveryAddr string, rest []string) error {
 		return fmt.Errorf("--write (%d) + --delete (%d) passa de 100%%", writeRatio, deleteRatio)
 	}
 	if (writeRatio > 0 || deleteRatio > 0) && apiWorkingSet == 0 {
-		return fmt.Errorf("--write/--delete só fazem sentido junto com --api <tamanhoConjunto>")
+		return fmt.Errorf("--write/--delete só fazem sentido junto com --chaves <n>")
 	}
 	if len(positional) > 1 {
 		return fmt.Errorf("argumento(s) não reconhecido(s): %v", positional[1:])
@@ -411,8 +384,8 @@ func runOverload(configFile, discoveryAddr string, rest []string) error {
 
 	// Reseta o estado de overload da invocação anterior -- importante no repl, onde o mesmo
 	// processo (e os mesmos campos em memória de config.Config) atende vários comandos em
-	// sequência; sem isso, um "overload 1 10 --api 100" deixaria o grupo e o modo --api
-	// vazando pro próximo "overload all 10" sem --api nenhum.
+	// sequência; sem isso, um "overload 1 10 --chaves 100" deixaria o grupo e o modo --chaves
+	// vazando pro próximo "overload all 10" sem --chaves nenhum.
 	config.Config.OverloadGroupOverride = nil
 	config.Config.ApiWorkingSetSize = apiWorkingSet
 	config.Config.ApiWriteRatio = writeRatio
@@ -452,7 +425,7 @@ func runOverload(configFile, discoveryAddr string, rest []string) error {
 	request.Init()
 
 	if apiWorkingSet > 0 {
-		fmt.Printf("overload: %s por %.0fs (Orderer=%s) -- modo --api: semeando %d chaves, "+
+		fmt.Printf("overload: %s por %.0fs (Orderer=%s) -- modo --chaves: semeando %d chaves, "+
 			"depois write=%d%% delete=%d%% get=%d%%...\n",
 			target, durationSec, config.Config.Orderer, apiWorkingSet,
 			writeRatio, deleteRatio, 100-writeRatio-deleteRatio)

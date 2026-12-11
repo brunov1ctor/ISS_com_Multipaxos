@@ -10,8 +10,7 @@ Duas espécies de item circulam em `st.active_requests`:
     refaz PREPARE/PROMISE (SetMembers cria e o líder envia o PREPARE em toda instância).
 
 O corte (ProposeIfDue -> CutBatch) espera, com a instância preparada, até o batch encher
-(BatchSize), o BatchTimeout vencer (contador simulado) ou chegar uma cross-op, que acorda o
-corte na hora. Pedidos que chegam enquanto a instância do grupo ainda está em consenso
+(BatchSize) ou o BatchTimeout vencer (contador simulado). Pedidos que chegam enquanto a instância do grupo ainda está em consenso
 esperam e saem juntos no próximo batch: é assim que o batch com vários pedidos aparece.
 
 Todas as mensagens em voo andam juntas (rodadas): quando todas chegam, cada item avança
@@ -23,7 +22,6 @@ import time
 
 from mirbftview.protocol.types import (
     Phase, MsgType, Message, RequestInfo, snapshot_client_request, key_to_group,
-    parse_cross_op_group_weights, pick_cross_op_group_count,
 )
 from mirbftview.engine.state import SimState
 from mirbftview.engine import node_log, phases
@@ -66,7 +64,9 @@ def _scenario_fires(st, key: str, req) -> bool:
 
 def tick(st: SimState):
     """Chamado a cada frame (~16ms). Avança mensagens e lógica."""
-    if st.paused and not st.advance_flag:
+    if node_log.encerrado(st):
+        st.paused = True          # cenário terminou: Retomar/Próximo não avançam até desmarcá-lo
+    if st.paused and (not st.advance_flag or node_log.encerrado(st)):
         st._last_wall = None      # na pausa o relógio do timeout congela
         return
     st.advance_flag = False
@@ -131,7 +131,7 @@ def tick(st: SimState):
     completed = []
 
     for req in list(st.active_requests):
-        if req not in st.active_requests:
+        if req not in st.active_requests or node_log.congelado(st, req):
             continue
         st.current_request = req
         _advance_request(st, req)
@@ -153,9 +153,11 @@ def tick(st: SimState):
             st.extra_messages = []
 
     new_messages.extend(node_log.step(st))
-    new_messages.extend(st.extra_messages)   # respostas de entregas disparadas na chegada (SN_POS, COMMIT)
+    new_messages.extend(st.extra_messages)   # respostas de entregas disparadas na chegada (COMMIT)
     st.extra_messages = []
     _spawn_requests(st, new_messages)
+    new_messages.extend(node_log._single_comandos(st))
+    node_log.single_fim(st, new_messages)
     st.messages = new_messages
     _update_global_phase(st)
 
@@ -173,8 +175,9 @@ def _advance_batch_timers(st: SimState):
     for inst in [r for r in st.active_requests if r.kind == "instance"]:
         if not (inst.phase == Phase.BATCH_CUT and getattr(inst, "_waiting", False)):
             continue
-        singles, cross = phases._queued(st, inst.leader, st.epoch_mgr.buckets_of_group(inst.group_id))
-        inst._wait_queued = singles + cross
+        if node_log.congelado(st, inst):
+            continue
+        inst._wait_queued = phases._queued(st, inst.leader, st.epoch_mgr.buckets_of_group(inst.group_id))
         inst._wait_limit = st.batch_timeout_ticks
         inst._wait_elapsed += dt * st.speed * phases.TICKS_PER_SEC
         inst._wait_size = st.batch_size
@@ -209,17 +212,17 @@ def _spawn_batch(st: SimState):
     from mirbftview.qt.canvas._constants import MSG_COLOR_POOL  # noqa: F401 (cores das instâncias)
 
     st.messages = []
-    for g in [g for g in st.groups if g.id != 0]:
+    for g in st.groups:
         _fill_window(st, g.id)
     st.messages, st.extra_messages = st.extra_messages, []
     st.phase = Phase.PREPARE
     if st.active_requests:
         st.current_request = st.active_requests[0]
     st.info_text = (
-        "✋ Cada grupo abre as suas primeiras instâncias de Paxos\n\n"
-        f"Até {st.max_in_flight} SNs por grupo em andamento (MaxInFlightSNs):\n"
+        "Cada grupo abre a sua primeira instância de Paxos\n\n"
+        f"{st.max_in_flight} SN por grupo em andamento (no Go são 2, MaxInFlightSNs):\n"
         "PREPARE → PROMISE → corte do batch → ACCEPT →\n"
-        "ACCEPTED → COMMIT. Quando o SN mais antigo fecha, nasce\n"
+        "ACCEPTED → COMMIT. Quando o SN fecha, nasce\n"
         "o seguinte (SN + nGrupos). Sem pedidos, o timeout corta\n"
         "um lote vazio.\n\n"
         "Os pedidos dos clientes só começam depois que todos os\n"
@@ -233,7 +236,7 @@ def _spawn_requests(st: SimState, new_messages: list):
     sem resposta, independente de as instâncias terem terminado (é isso que enche os buckets).
 
     SÓ gera algo enquanto st.overload_active -- fiel ao sistema real: deploy sobe o sistema e
-    ele fica parado, nada de tráfego sozinho, até "overload <protocolo|grupo> <duração>" ser
+    ele fica parado, nada de tráfego sozinho, até "overload <all|grupo> <duração>" ser
     digitado (ver handle_overload_command). Sem isso, dar play só anima o que já existe
     (PREPARE/PROMISE das instâncias), não cria pedido novo nenhum."""
     from mirbftview.qt.canvas._constants import MSG_COLOR_POOL
@@ -243,12 +246,10 @@ def _spawn_requests(st: SimState, new_messages: list):
     pending = len(st.pending_info)
     in_flight = any(r.kind == "request" for r in st.active_requests)
     if st.scenarios.get('single_request', False):
-        # Didático: um pedido por vez, só quando o anterior foi respondido
-        n = 1 if (pending == 0 and not in_flight) else 0
-    else:
-        if st.round_count % max(st.arrival_every, 1) != 0 or pending >= st.max_pending:
-            return
-        n = st.arrival_burst
+        return  # o cenário manda o seu único comando (node_log._single_comandos)
+    if st.round_count % max(st.arrival_every, 1) != 0 or pending >= st.max_pending:
+        return
+    n = st.arrival_burst
 
     for _ in range(n):
         color = MSG_COLOR_POOL[st.spawn_counter % len(MSG_COLOR_POOL)]
@@ -340,7 +341,7 @@ def _advance_instance(st: SimState, req: RequestInfo):
         if all(getattr(i, '_prepared_once', False) for i in st.instances.values()) and not st.prepared:
             st.prepared = True
             # Fiel ao sistema real: o sistema subiu e está pronto, mas ocioso -- nada de
-            # tráfego sozinho até "overload" ou um put/get/transfer manual (ver
+            # tráfego sozinho até "overload" ou um put/get manual (ver
             # _spawn_requests/handle_overload_command).
             st.info_text = (
                 "Sistema pronto, esperando comandos.\n\n"
@@ -413,7 +414,8 @@ def _fill_window(st: SimState, gid: int):
         st.messages = []
         phases.phase_prepare(st)
         _tag_messages(st, nxt)
-        st.extra_messages.extend(st.messages)
+        if not node_log.congelado(st, nxt):   # cenário isolado: o PREPARE de outro SN não aparece
+            st.extra_messages.extend(st.messages)
     st.messages = saved_msgs
     st.current_request = saved_current
 
@@ -446,40 +448,41 @@ def _generate_client_request(st: SimState, color: str) -> RequestInfo:
 
       - cada cliente mantém seu PRÓPRIO contador sequencial (seqNr);
       - a chave é sempre K{seqNr:08d} (sequencial, não aleatória);
-      - TX vs GET é decidido deterministicamente por seqNr%100 < CrossOpRatio; as chaves de
-        uma TX ficam a 1000 de distância, e a quantidade vem do CrossOpGroupWeights;
-      - o GRUPO é uma CONSEQUÊNCIA do hash real da chave (key_to_group).
-
-    Se as chaves de uma TX colidirem no mesmo grupo, a operação vira single-group de verdade.
+      - o pedido é um GET de uma chave e vai a um único grupo, o do hash da chave (key_to_group).
     """
-    data_groups = [g for g in st.groups if g.id != 0]
+    data_groups = list(st.groups)
     num_data_groups = len(data_groups)
 
     client = random.choice(st.clients)
     seq_nr = st.client_seq.get(client.id, 0)
     st.client_seq[client.id] = seq_nr + 1
 
-    cross_ratio_pct = round(st.cross_op_pct * 100)
     k1 = f"K{seq_nr:08d}"
-    force_cross = st.scenarios.get('cross_group', False)
-    if (seq_nr % 100) < cross_ratio_pct or force_cross:
-        weights = parse_cross_op_group_weights(st.cross_op_group_weights)
-        n_keys = pick_cross_op_group_count(seq_nr, weights)
-        keys = [f"K{seq_nr + i * 1000:08d}" for i in range(n_keys)]
-        touched = sorted({key_to_group(k, num_data_groups) for k in keys})
-        payload = "TX " + ",".join(keys)
+    n_api = st.overload_api if st.overload_active else 0
+    if n_api:
+        # createAPIPayload: semeadura (um APIPUT por seqNr) e depois PUT/DELETE/GET
+        # numa chave já semeada, pela mesma regra determinística por seqNr.
+        if seq_nr < n_api:
+            payload = f"APIPUT K{seq_nr:08d} seed-{seq_nr:08d}"
+            k = f"K{seq_nr:08d}"
+        else:
+            k, pct = f"K{seq_nr % n_api:08d}", seq_nr % 100
+            if pct < st.overload_write:
+                payload = f"APIPUT {k} w-{seq_nr:08d}"
+            elif pct < st.overload_write + st.overload_delete:
+                payload = f"APIDELETE {k}"
+            else:
+                payload = f"APIGET {k}"
+        touched = [key_to_group(k, num_data_groups)]
     else:
         payload = f"GET {k1}"
         touched = [key_to_group(k1, num_data_groups)]
 
-    # overload com grupo pinado (não "all"): força TouchedGroups pro grupo escolhido, GET ou
-    # TX tanto faz -- mesmo comportamento de config.Config.OverloadGroupOverride em
-    # createRequest() (client.go): quem pina ignora o hash, até pra TX (que vira single-group
-    # de fato, perde o cross-op -- ver a conversa sobre essa pegadinha).
+    # overload com grupo pinado (não "all"): força TouchedGroups pro grupo escolhido -- mesmo
+    # comportamento de config.Config.OverloadGroupOverride em createRequest() (client.go).
     if st.overload_active and st.overload_group_override is not None:
         touched = [st.overload_group_override]
 
-    is_cross = len(touched) > 1
     group_id = touched[0]
     group = st.groups[group_id]
     quorum = len(group.members) // 2 + 1
@@ -497,7 +500,6 @@ def _generate_client_request(st: SimState, color: str) -> RequestInfo:
         leader=leader,
         ballot=0,
         quorum=quorum,
-        is_cross_group=is_cross,
         touched_groups=touched,
         phase=Phase.CLIENT_SEND,
         color=color,
@@ -515,7 +517,7 @@ HELP_TEXT = """orderingclient -- cliente do sistema (MirBFT/ISS), dois modos:
    orderingclient <config_file> <discovery_addr:port> <out_file_prefix> [profiler_output_prefix]
 
    Conecta, espera a 1a atribuição de bucket e começa a mandar tráfego sintético sozinho,
-   conforme RequestRate/CrossOpRatio/ClientRunTime etc. do config.yml. Ainda existe por causa
+   conforme RequestRate/ClientRunTime etc. do config.yml. Ainda existe por causa
    dos sweeps automatizados (generate-local-config.sh) e porque "overload" (abaixo) usa esse
    MESMO motor por dentro -- no fluxo normal (deploy só sobe o sistema, fica esperando), você
    usa "overload" em vez de chamar isso direto.
@@ -545,26 +547,24 @@ comandos:
   delete [groupID] <key>                   -- apaga key (idempotente -- nao e erro apagar
                                             -- chave inexistente). Com/sem groupID: mesma
                                             -- regra de put/get
-  transfer <fromGroup> <fromKey> <toGroup> <toKey> <amount>
-                                            -- move amount de fromKey (fromGroup) pra toKey (toGroup)
-  overload <protocolo|grupo> <duracaoSegundos> [--api <tamanhoConjunto> [--write <pct>]
+  multicast <grupo> <mensagem>             -- multicast da mensagem para o grupo, em
+                                            -- ordem total global
+  overload <all|grupo> <duracaoSegundos> [--chaves <n> [--write <pct>]
            [--delete <pct>]] [outPrefix]
                                             -- liga o gerador de carga continua por
-                                            -- duracaoSegundos. <protocolo|grupo> aceita um nome
-                                            -- (multipaxos/pbft/hotstuff/raft/all) so como rotulo
-                                            -- de confirmacao contra o Orderer do config.yml, OU
-                                            -- um numero de grupo (MultiPaxosMulticast) pra pinar
-                                            -- toda a carga gerada nesse grupo.
-                                            -- Sem --api: payload sintetico de sempre (GET/TX,
-                                            -- RequestRate/CrossOpRatio do config.yml -- nunca
+                                            -- duracaoSegundos. all: cada chave vai pro grupo
+                                            -- do hash; um numero de grupo prende toda a carga
+                                            -- gerada nesse grupo.
+                                            -- Sem --chaves: payload sintetico de sempre (GET,
+                                            -- RequestRate do config.yml -- nunca
                                             -- toca o estado real da API).
-                                            -- Com --api <N>: semeia N chaves de verdade
+                                            -- Com --chaves <N>: semeia N chaves de verdade
                                             -- (APIPUT) ANTES de comecar a medir, depois GET
                                             -- (padrao) / PUT (sobrescreve, --write <pct>) /
                                             -- DELETE (--delete <pct>) so sobre essas N chaves
                                             -- ja semeadas -- found=true garantido de verdade.
   repl                                      -- conecta uma vez e fica lendo comando por comando
-                                            -- do terminal (ls/put/get/delete/transfer/overload/
+                                            -- do terminal (ls/put/get/delete/multicast/overload/
                                             -- exit),
                                             -- reaproveitando a mesma conexao -- evita pagar o
                                             -- handshake (discovery + TLS com todo orderer) a
@@ -580,7 +580,7 @@ exemplos (de dentro de um nó já deployado -- config/addr resolvidos sozinhos):
   orderingclient put pedido-42 "dados do pedido"
   orderingclient delete 1 saldo:alice
   orderingclient overload all 30
-  orderingclient overload 1 30 --api 10000 --delete 10   # carga real no G1, 10k chaves, 10% delete
+  orderingclient overload 1 30 --chaves 10000 --delete 10   # carga real no G1, 10k chaves, 10% delete
   orderingclient repl                           # vários comandos, uma conexão só
   orderingclient                                # idem -- "repl" nem precisa ser digitado
 
@@ -601,8 +601,7 @@ def simulate_ls_output(st: SimState) -> list[str]:
     lines.append("")
     lines.append(f"Grupos ({len(st.groups)}):")
     for g in st.groups:
-        if g.id != 0:
-            lines.append(f"  G{g.id}: membros {g.members}")
+        lines.append(f"  G{g.id}: membros {g.members}")
     return lines
 
 
@@ -627,19 +626,14 @@ def simulate_api_response(st: SimState, group_id: int, payload: str, result=None
     if verb == "APIDELETE" and len(parts) == 2:
         deleted = result if result is not None else (parts[1] in kv)
         return [f"deleted={str(bool(deleted)).lower()}"]
-    if verb == "APITRANSFER":
-        fields = payload.split()
-        if len(fields) == 6:
-            _, fg, fk, tg, tk, amt = fields
-            return [f"OK -- transfer aplicado (G{fg}→G{tg}, valor {amt})"]
     return [f"OK ({verb})"]
 
 
 def handle_overload_command(st: SimState, raw_text: str):
-    """"overload <protocolo|grupo> <duração>" digitado no campo de comando -- espelha
+    """"overload <all|grupo> <duração>" digitado no campo de comando -- espelha
     cmd/orderingclient/apimode.go:runOverload, mas aqui não dispara nenhum pedido na hora: só
     LIGA st.overload_active por `duração` segundos simulados (convertidos em ticks via
-    TICKS_PER_SEC), o que faz _spawn_requests voltar a gerar GET/TX sozinho nesse intervalo --
+    TICKS_PER_SEC), o que faz _spawn_requests voltar a gerar GET sozinho nesse intervalo --
     desliga sozinho quando o tempo acaba (ver tick()). Diferente de ls/help (que só mostram
     texto), overload muda estado de verdade, então NÃO passa por local_command_output.
     Devolve (linhas, erro) -- exatamente um dos dois é None. (None, None) se raw_text nem
@@ -647,8 +641,44 @@ def handle_overload_command(st: SimState, raw_text: str):
     parts = raw_text.strip().split()
     if not parts or parts[0].lower() != "overload":
         return None, None
-    if len(parts) != 3:
-        return None, "uso: overload <protocolo|grupo> <duração_segundos>"
+    uso = ("uso: overload <all|grupo> <duração_segundos> "
+           "[--chaves <n> [--write <pct>] [--delete <pct>]] [outPrefix]")
+    if len(parts) < 3:
+        return None, uso
+    # Flags em qualquer ordem depois da duração; sobra no máximo um outPrefix (runOverload).
+    api = write = delete = 0
+    pos = []
+    i = 3
+    while i < len(parts):
+        f = parts[i]
+        if f in ("--chaves", "--write", "--delete"):
+            if i + 1 >= len(parts):
+                return None, f"{f} precisa de um valor"
+            try:
+                v = int(parts[i + 1])
+            except ValueError:
+                v = -1
+            if f == "--chaves":
+                if v <= 0:
+                    return None, f"tamanho de conjunto inválido pra --chaves: {parts[i + 1]}"
+                api = v
+            else:
+                if not 0 <= v <= 100:
+                    return None, f"porcentagem inválida pra {f}: {parts[i + 1]}"
+                if f == "--write":
+                    write = v
+                else:
+                    delete = v
+            i += 2
+            continue
+        pos.append(f)
+        i += 1
+    if len(pos) > 1:
+        return None, uso
+    if write + delete > 100:
+        return None, f"--write ({write}) + --delete ({delete}) passa de 100%"
+    if (write or delete) and not api:
+        return None, "--write/--delete só fazem sentido junto com --chaves <n>"
     target = parts[1]
     try:
         duration_sec = float(parts[2])
@@ -657,7 +687,7 @@ def handle_overload_command(st: SimState, raw_text: str):
     if duration_sec <= 0:
         return None, "duração precisa ser maior que zero"
 
-    data_groups = [g.id for g in st.groups if g.id != 0]
+    data_groups = [g.id for g in st.groups]
     group_override = None
     try:
         gid = int(target)
@@ -668,23 +698,22 @@ def handle_overload_command(st: SimState, raw_text: str):
             return None, f"grupo {gid} não existe (grupos de dados: {data_groups})"
         group_override = gid
     elif target.lower() != "all":
-        known = {"multipaxos", "pbft", "hotstuff", "raft"}
-        if target.lower() not in known:
-            return None, (f"protocolo/grupo desconhecido: {target!r} "
-                           f"(use multipaxos/pbft/hotstuff/raft/all ou um número de grupo)")
-        if target.lower() != "multipaxos":
-            # Esta simulação É sempre MultiPaxosMulticast -- mesmo aviso que o Go dá quando o
-            # rótulo pedido não bate com o Orderer do config.yml carregado.
-            pass  # segue mesmo assim, igual o Go faz (só rotula, não muda roteamento)
+        return None, f"alvo desconhecido: {target!r} (use all ou um número de grupo)"
 
     st.overload_active = True
     st.overload_group_override = group_override
     st.overload_label = target
+    st.overload_api, st.overload_write, st.overload_delete = api, write, delete
     st.overload_end_tick = st.tick_count + int(duration_sec * phases.TICKS_PER_SEC)
 
     pin_txt = f" -- pinado no G{group_override}" if group_override is not None else " -- roteamento automático (hash)"
+    if api:
+        modo = (f"modo --chaves: semeia {api} chaves (APIPUT), depois {write}% PUT, "
+                f"{delete}% DELETE, {100 - write - delete}% GET")
+    else:
+        modo = "Carga automática (GET)"
     return [f"overload: {target} por {duration_sec:.0f}s{pin_txt}",
-            "", "Carga automática (GET/TX) ligada -- desliga sozinha quando o tempo acabar."], None
+            "", f"{modo} ligada -- desliga sozinha quando o tempo acabar."], None
 
 
 def local_command_output(st: SimState, raw_text: str) -> list[str] | None:
@@ -692,7 +721,7 @@ def local_command_output(st: SimState, raw_text: str) -> list[str] | None:
     NA VIDA REAL eles também não passam: "help" nem chega a conectar (main.go intercepta antes
     de tudo), e "ls" só bate no proxy e volta, sem consenso (ver PreprocessRequest). Devolve None
     se raw_text não é um desses dois -- a UI então cai pro caminho normal
-    (inject_client_command), que SIMULA o pipeline de verdade pra put/get/transfer/overload."""
+    (inject_client_command), que SIMULA o pipeline de verdade pra put/get/delete/multicast."""
     first = raw_text.strip().split()[0].lower() if raw_text.strip() else ""
     if first in ("help", "-h", "--help"):
         return HELP_TEXT.splitlines()
@@ -704,12 +733,10 @@ def local_command_output(st: SimState, raw_text: str) -> list[str] | None:
 def _api_payload_and_groups(st: SimState, parts: list[str]):
     """Traduz o comando digitado (mesma sintaxe de 'orderingclient api ... <comando>', ver
     cmd/orderingclient/apimode.go) para o payload de verdade que trafega na rede
-    (request/command.go: EncodePut/EncodeGet/EncodeTransfer) e os grupos tocados -- fiel ao
-    sistema real (o groupID NUNCA vai dentro do payload de Put/Get, só em TouchedGroups; já
-    o Transfer embute fromGroup/toGroup no próprio payload, porque cada réplica precisa ler
-    isso pra saber se ela é o lado "from" ou "to"). Devolve (payload, touched_groups, erro) --
+    (request/command.go: EncodePut/EncodeGet) e o grupo -- fiel ao sistema real (o groupID
+    nunca vai dentro do payload, só em TouchedGroups). Devolve (payload, touched_groups, erro) --
     erro não vazio se o comando não é reconhecido ou tem argumento inválido."""
-    data_groups = [g.id for g in st.groups if g.id != 0]
+    data_groups = [g.id for g in st.groups]
     verb = parts[0].lower() if parts else ""
     try:
         # put/get: grupo OPCIONAL -- tamanho de parts já desambigua (igual apimode.go: 3 args
@@ -739,19 +766,12 @@ def _api_payload_and_groups(st: SimState, parts: list[str]):
             if gid not in data_groups:
                 return None, None, f"grupo {gid} não existe (grupos de dados: {data_groups})"
             return f"APIDELETE {parts[2]}", [gid], ""
-        # multicast <grupo[,grupo...]> <mensagem> -- igual cmd/orderingclient/apimode.go.
+        # multicast <grupo> <mensagem> -- igual cmd/orderingclient/apimode.go.
         if verb == "multicast" and len(parts) >= 3:
-            groups = sorted({int(g) for g in parts[1].split(",")})
-            bad = [g for g in groups if g not in data_groups]
-            if bad:
-                return None, None, f"grupo {bad} não existe (grupos de dados: {data_groups})"
-            return " ".join(parts[2:]), groups, ""
-        if verb == "transfer" and len(parts) == 6:
-            fg, tg = int(parts[1]), int(parts[3])
-            if fg not in data_groups or tg not in data_groups:
-                return None, None, f"grupo inexistente (grupos de dados: {data_groups})"
-            amount = int(parts[5])
-            return f"APITRANSFER {fg} {parts[2]} {tg} {parts[4]} {amount}", sorted({fg, tg}), ""
+            gid = int(parts[1])
+            if gid not in data_groups:
+                return None, None, f"grupo {gid} não existe (grupos de dados: {data_groups})"
+            return " ".join(parts[2:]), [gid], ""
     except ValueError:
         return None, None, "argumento numérico inválido"
     return None, None, (
@@ -759,16 +779,15 @@ def _api_payload_and_groups(st: SimState, parts: list[str]):
         "  put [grupo] <chave> <valor>\n"
         "  get [grupo] <chave>\n"
         "  delete [grupo] <chave>\n"
-        "  transfer <deGrupo> <deChave> <paraGrupo> <paraChave> <valor>\n"
-        "  multicast <grupo[,grupo...]> <mensagem>"
+        "  multicast <grupo> <mensagem>"
     )
 
 
 def inject_client_command(st: SimState, client_id: int, raw_text: str) -> str:
     """Pedido manual: o usuário digita um comando (mesma sintaxe de
-    'orderingclient api ... put/get/transfer' -- ver apimode.go) na bolinha de um cliente,
+    'orderingclient api ... put/get/delete' -- ver apimode.go) na bolinha de um cliente,
     pra simular a execução DESSE comando específico no sistema, em vez de esperar o gerador
-    de carga aleatório (_generate_client_request) produzir um GET/TX por conta própria.
+    de carga aleatório (_generate_client_request) produzir um GET por conta própria.
     Devolve "" em caso de sucesso, ou uma mensagem de erro para mostrar na UI."""
     from mirbftview.qt.canvas._constants import MSG_COLOR_POOL
 
@@ -802,7 +821,6 @@ def inject_client_command(st: SimState, client_id: int, raw_text: str) -> str:
         leader=leader,
         ballot=0,
         quorum=quorum,
-        is_cross_group=len(touched) > 1,
         touched_groups=touched,
         phase=Phase.CLIENT_SEND,
         color=color,
@@ -843,8 +861,7 @@ def _do_client_send(st: SimState, req: RequestInfo):
     st.log_event(Phase.CLIENT_SEND, "Cliente envia request",
                  f"{client.name} -> Node {req.proxy_node} (proxy, clSn={req.client_sn} % {len(st.nodes)} nós)\n"
                  f"Payload: \"{req.payload}\" | Hash: {payload_hash[:8]}\n"
-                 f"Grupo: G{req.group_id}"
-                 + (f" (toca {['G' + str(g) for g in req.touched_groups]})" if req.is_cross_group else "") + "\n"
+                 f"Grupo: G{req.group_id}\n"
                  f"Proxy {'é' if proxy_in_group else 'NÃO é'} membro de G{req.group_id}",
                  "orange")
 

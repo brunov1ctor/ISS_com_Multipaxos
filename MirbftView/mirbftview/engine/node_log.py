@@ -1,8 +1,7 @@
 """O que cada nó aplicou, na ordem dele, e o cenário "COMMIT atrasado".
 
 Como o ISS (sndeliver.go no Go): o nó aplica os SNs dos seus grupos juntos, em ordem, e espera
-o SN que falta. A cross-op é aplicada na maior posição entre os grupos que ela toca; cada grupo
-avisa os outros da posição da sua cópia (SN_POS). Isso dá ordem total global.
+o SN que falta. Cada pedido vai a um único grupo e sai no SN em que esse grupo o decidiu.
 """
 
 from mirbftview.protocol.types import Message, MsgType, Phase
@@ -14,7 +13,7 @@ HELD_ROUNDS = 8   # rodadas que o COMMIT fica retido depois de o nó começar a 
 
 def _par(st):
     """Dois grupos de dados com ao menos dois nós em comum."""
-    data = [g for g in st.groups if g.id != 0]
+    data = list(st.groups)
     for i, g in enumerate(data):
         for h in data[i + 1:]:
             if len(set(g.members) & set(h.members)) >= 2:
@@ -43,8 +42,7 @@ def apply(st, req):
     Aplicar e responder só acontecem na entrega, em ordem de SN (_drain)."""
     from mirbftview.engine.phases import bucket_remove
     lote = [{"sn": req.sn, "idx": i, "group": req.group_id, "label": m["label"],
-             "payload": m.get("payload") or "", "cross": bool(m.get("cross")),
-             "touched": list(m.get("touched") or [req.group_id]), "round": st.round_count,
+             "payload": m.get("payload") or "", "round": st.round_count,
              "leader": req.leader, "client_id": m.get("client_id"), "client_sn": m.get("client_sn"),
              "proxy": m.get("proxy"), "color": m.get("color", "")}
             for i, m in enumerate(req.members)]
@@ -63,15 +61,13 @@ def apply(st, req):
 # ── Entrega por SN ─────────────────────────────────────────────────────────
 
 def _nd(st, nid):
-    """Estado de entrega do nó: próximo SN de cada grupo, itens prontos, cross-ops em aberto."""
+    """Estado de entrega do nó: próximo SN de cada grupo e itens prontos."""
     d = st.node_dec.get(nid)
     if d is None:
         em = st.epoch_mgr
-        groups = [g for g in st.nodes[nid].groups if g != 0]
+        groups = list(st.nodes[nid].groups)
         d = st.node_dec[nid] = {"next": {g: em._data_group_index.get(g, 0) for g in groups},
-                                "ready": [], "known": {}, "copies": {}, "open": {},
-                                "done": set(), "wait": "", "pend": {}, "since": {},
-                                "resent": set()}
+                                "ready": [], "wait": "", "pend": {}}
     return d
 
 
@@ -89,89 +85,47 @@ def _decide(st, nid, gid, sn, lote):
 
 
 def _decide_one(st, nid, gid, sn, lote):
-    """OnDecided (sndeliver.go): single-group fica pronto; cross-op guarda a posição e o nó
-    avisa os membros dos outros grupos tocados (SN_POS)."""
+    """OnDecided (sndeliver.go): os pedidos do lote ficam prontos na posição (SN, índice)."""
     d = _nd(st, nid)
     for e in lote:
-        pos = (e["sn"], e["idx"])
-        if not e["cross"]:
-            d["ready"].append((pos, e))
-            continue
-        lab = e["label"]
-        if lab in d["done"] or gid in d["copies"].setdefault(lab, {}):
-            continue
-        d["known"].setdefault(lab, {}).setdefault(gid, pos)
-        d["copies"][lab][gid] = e
-        d["open"][lab] = e["touched"]
-        d["since"].setdefault(lab, st.tick_count)
-        _send_pos(st, nid, gid, sn, e)
-        _close(d, lab)
+        d["ready"].append(((e["sn"], e["idx"]), e))
     d["next"][gid] = sn + st.epoch_mgr.sn_stride
 
 
-def _close(d, lab):
-    """Com todas as posições e as cópias dos grupos do nó, a cross-op fica pronta na maior."""
-    touched = d["open"][lab]
-    known = d["known"].get(lab, {})
-    if any(g not in known for g in touched):
-        return
-    if any(g in d["next"] and g not in d["copies"].get(lab, {}) for g in touched):
-        return
-    final = max(known[g] for g in touched)
-    e = next(iter(d["copies"][lab].values()))
-    d["ready"].append((final, dict(e, sn=final[0], group=e["group"])))
-    del d["open"][lab]
-
-
 def _drain(st, nid):
+    """Entrega, em ordem, tudo abaixo da fronteira (menor SN ainda não decidido dos grupos do nó)."""
     d = _nd(st, nid)
     f_sn = min(d["next"].values())
     limit = (f_sn, 0)
     why = "espera SN %d de G%d" % (f_sn, min(g for g, s in d["next"].items() if s == f_sn))
-    for lab, touched in d["open"].items():
-        lb = (0, 0)
-        for g in touched:
-            p = d["known"].get(lab, {}).get(g)
-            if p is None and g in d["next"]:
-                p = (d["next"][g], 0)
-            if p is not None and p > lb:
-                lb = p
-        if lb < limit:
-            limit = lb
-            falta = [g for g in touched if g not in d["known"].get(lab, {})]
-            why = f"espera a posição de {lab} em G{falta[0]}" if falta else why
     d["ready"].sort(key=lambda t: t[0])
     log = st.node_log.setdefault(nid, [])
     saem = []
     while d["ready"] and d["ready"][0][0] < limit:
         _, e = d["ready"].pop(0)
-        if e["cross"]:
-            d["done"].add(e["label"])
         log.append(dict(e, round=st.round_count))
-        saem += _delivered(st, nid, d, e)
+        r = _delivered(st, nid, e)
+        if r:
+            saem.append(r)
     d["wait"] = why if d["ready"] else ""
     _notify(st, nid, saem)
 
 
-def _delivered(st, nid, d, e):
-    """deliverGroup (Go): cada réplica aplica no estado do grupo e avisa o proxy. Pedidos da API
-    são avisados por qualquer réplica; os do benchmark, só pelo líder do SN. Na cross-op, cada
-    grupo aplica a sua parte; o proxy responde na primeira notificação."""
+def _delivered(st, nid, e):
+    """deliverGroup (Go): a réplica aplica no estado do grupo e avisa o proxy. Pedidos da API
+    são avisados por qualquer réplica; os do benchmark, só pelo líder do SN."""
     from mirbftview.engine.phases import _apply_committed_payload
-    copias = d["copies"].get(e["label"], {}) if e["cross"] else {e["group"]: e}
-    out = []
-    for g, c in sorted(copias.items()):
-        api = c["payload"].startswith("API")
-        chave = (c["label"], g)
-        if api and chave not in st.kv_applied:
-            # O simulador guarda um estado por grupo: aplica na primeira réplica que entrega.
-            st.kv_applied[chave] = _apply_committed_payload(st, g, c["payload"])
-        if c.get("client_id") is None or (not api and c.get("leader") != nid):
-            continue
-        if st.proxy.notify_commit(c["client_id"], c["client_sn"]) is not None:
-            st.pending_info.pop((c["client_id"], c["client_sn"]), None)
-            out.append(dict(c, group=g, result=st.kv_applied.get(chave)))
-    return out
+    api = e["payload"].startswith("API")
+    chave = (e["label"], e["group"])
+    if api and chave not in st.kv_applied:
+        # O simulador guarda um estado por grupo: aplica na primeira réplica que entrega.
+        st.kv_applied[chave] = _apply_committed_payload(st, e["group"], e["payload"])
+    if e.get("client_id") is None or (not api and e.get("leader") != nid):
+        return None
+    if st.proxy.notify_commit(e["client_id"], e["client_sn"]) is None:
+        return None
+    st.pending_info.pop((e["client_id"], e["client_sn"]), None)
+    return dict(e, result=st.kv_applied.get(chave))
 
 
 def _notify(st, nid, itens):
@@ -198,22 +152,6 @@ def _notify(st, nid, itens):
                      f"e avisa o proxy Node {proxy}", "green")
 
 
-def _send_pos(st, nid, gid, sn, e):
-    """sendSNPos: todo nó que decide a cópia avisa a posição aos membros dos outros grupos
-    tocados (os do próprio grupo já sabem pelo log)."""
-    alvo = sorted({n for g in e["touched"] if g != gid
-                   for n in st.groups[g].members} - set(st.groups[gid].members) - {nid})
-    for n in alvo:
-        if n in st.down_nodes:
-            continue
-        st.extra_messages.append(Message(
-            MsgType.SN_POS, nid, n, label=f"POS {e['label']} G{gid} SN{sn}",
-            detail=f"cross-op {e['label']} ficou no SN {sn} de G{gid}",
-            sn=sn, color="#7FD1FF",
-            on_arrive=(lambda st_, n=n, lab=e["label"], g=gid, p=(e["sn"], e["idx"]),
-                       t=e["touched"]: _pos_arrived(st_, n, lab, g, p, t))))
-
-
 def behind(st, nid, gid):
     """Behind (sndeliver.go): o grupo gid está mais de uma janela atrás de outro grupo do nó."""
     d = st.node_dec.get(nid)
@@ -222,54 +160,6 @@ def behind(st, nid, gid):
     lim = st.epoch_mgr.sn_stride * max(int(st.max_in_flight), 1)
     nx = d["next"][gid]
     return any(o - nx > lim for o in d["next"].values())
-
-
-def _resend(st):
-    """resendLoop: cross-op decidida aqui que, depois de um prazo, ainda não tem a posição de
-    algum grupo tocado é reenviada a ele (a cópia pode ter se perdido com o proxy). Quem reenvia
-    é o líder do SN da cópia; os outros só depois do dobro do prazo."""
-    from mirbftview.engine.phases import TICKS_PER_SEC, bucket_add
-    after = max(TICKS_PER_SEC, 10 * st.batch_timeout_ticks)
-    for nid, d in st.node_dec.items():
-        if nid in st.down_nodes:
-            continue
-        for lab, touched in list(d["open"].items()):
-            copias = d["copies"].get(lab, {})
-            idade = st.tick_count - d["since"].get(lab, st.tick_count)
-            if lab in d["resent"] or not copias or idade < after:
-                continue
-            lider = any(c.get("leader") == nid for c in copias.values())
-            if not lider and idade < 2 * after:
-                continue
-            d["resent"].add(lab)
-            e = next(iter(copias.values()))
-            meta = {"color": e["color"], "client_id": e["client_id"], "client_sn": e["client_sn"],
-                    "proxy": e["proxy"], "cross": True, "touched": list(touched),
-                    "payload": e["payload"]}
-            for g in touched:
-                if g in d["known"].get(lab, {}):
-                    continue
-                b = st.epoch_mgr.get_request_bucket(e["client_id"], e["client_sn"], g)
-                st.log_event(Phase.BUCKET_ASSIGN, "Reenvio de copia",
-                             f"Node {nid}: {lab} sem posicao de G{g} depois do prazo;\n"
-                             f"reenvia a copia a G{g}", "orange")
-                for n in st.groups[g].members:
-                    if n in st.down_nodes:
-                        continue
-                    st.extra_messages.append(Message(
-                        MsgType.CLIENT_REQUEST, nid, n, label=f"REENVIO {lab} G{g}",
-                        detail=f"GroupForward group=G{g} (reenvio)", color="#FFB020",
-                        on_arrive=(lambda st_, n=n, bb=b, l=lab, m=meta: bucket_add(st_, n, bb, l, m))))
-
-
-def _pos_arrived(st, nid, lab, gid, pos, touched):
-    d = _nd(st, nid)
-    if lab in d["done"] or gid in d["known"].get(lab, {}):
-        return
-    d["known"].setdefault(lab, {})[gid] = pos
-    d["open"].setdefault(lab, touched)
-    _close(d, lab)
-    _drain(st, nid)
 
 
 # ── Cenário ──────────────────────────────────────────────────────────────────────────────
@@ -285,8 +175,7 @@ def _arrived(st, nid, gid):
 
 
 def step(st):
-    """Uma rodada: reenvio de cópias sem posição, COMMITs retidos do cenário e o próximo comando."""
-    _resend(st)
+    """Uma rodada: COMMITs retidos do cenário e o próximo comando."""
     msgs = []
     for (nid, gid), held in list(st.node_held.items()):
         if held["sent"] or not held["queue"]:
@@ -323,13 +212,107 @@ def _comandos(st):
     return msgs
 
 
+# ── Cenário "Uma mensagem por vez" ──────────────────────────────────────────────────────────
+
+KEY_1 = "single_request"
+
+
+def _aberto(st, gid):
+    """Menor SN do grupo ainda sem decisão."""
+    from mirbftview.engine.tick import _DECIDED
+    sns = [r.sn for r in st.active_requests
+           if r.kind == "instance" and r.group_id == gid and r.phase not in _DECIDED]
+    return min(sns) if sns else st.epoch_mgr.next_sn_for(gid)
+
+
+def congelado(st, req):
+    """Instância parada pelo cenário: só o SN do pedido anda (1 e 3), ou todos menos o grupo dele (2)."""
+    iso = st.single_iso if st.scenarios.get(KEY_1, False) else None
+    if not iso or req.kind != "instance":
+        return False
+    g, sn = iso
+    return req.group_id == g if sn is None else (req.group_id, req.sn) != (g, sn)
+
+
+def _single_envia(st, cmd, cli, g):
+    from mirbftview.engine.tick import inject_client_command
+    sn = _aberto(st, g)
+    st.single_iso = (g, sn)
+    st.messages = []
+    inject_client_command(st, cli, cmd)
+    msgs, st.messages = st.messages, []
+    st.log_event(Phase.SCENARIO, "Uma mensagem por vez",
+                 f"Cliente {cli} envia '{cmd}' (G{g}). So o SN {sn} de G{g} anda.", "accent")
+    return msgs
+
+
+def _single_comandos(st):
+    """Dois comandos em G0: put no SN 0, os outros grupos avançam, get no SN seguinte de G0."""
+    if not st.scenarios.get(KEY_1, False) or not st.prepared:
+        return []
+    import random
+    if st.single_demo == 0 and not st.pending_info:
+        g = st.groups[0].id   # o SN 0 é entregue sem esperar outro grupo
+        k = random.choice("xyz")
+        cli = random.choice(st.clients).id if st.clients else 0
+        st.single_cmd = (g, k, cli)
+        st.single_demo = 1
+        return _single_envia(st, f"put {g} {k} {random.randint(1, 99)}", cli, g)
+    if st.single_demo == 2:
+        g, k, cli = st.single_cmd
+        alvo = _aberto(st, g)
+        if all(_aberto(st, h.id) > alvo for h in st.groups if h.id != g):
+            st.single_demo = 3
+            return _single_envia(st, f"get {g} {k}", cli, g)
+    return []
+
+
+def _resposta_no_ar(msgs):
+    for m in msgs:
+        if m.to_is_client:
+            return True
+        nxt = m.then if isinstance(m.then, list) else ([m.then] if m.then else [])
+        if _resposta_no_ar(nxt):
+            return True
+    return False
+
+
+def single_fim(st, msgs):
+    """Resposta do 1º comando: os outros grupos avançam. Do 2º: fim, simulação pausada."""
+    if st.single_demo not in (1, 3) or st.pending_info or _resposta_no_ar(msgs):
+        return
+    g = st.single_cmd[0]
+    if st.single_demo == 1:
+        st.single_demo = 2
+        st.single_iso = (g, None)
+        st.log_event(Phase.SCENARIO, "Uma mensagem por vez",
+                     f"Resposta recebida. Agora G{g} para e os outros grupos decidem os seus SNs\n"
+                     f"(lotes vazios), ate passarem do proximo SN de G{g}.", "accent")
+        st.info_text = ("Os outros grupos avançam\n\n"
+                        "A entrega é linear: o próximo SN deste grupo só é entregue\n"
+                        "depois dos SNs menores dos outros grupos de cada nó.\n"
+                        "Eles decidem lotes vazios (NOP) até passar dele.")
+        return
+    st.single_demo = 4
+    st.single_iso = None
+    st.paused = True
+    st.log_event(Phase.SCENARIO, "Uma mensagem por vez",
+                 "O cliente recebeu a segunda resposta. Fim do cenario: a simulacao fica parada ate desmarca-lo.", "accent")
+    st.info_text = ("Fim do cenário\n\n"
+                    "Os dois pedidos foram decididos em SNs seguidos do grupo,\n"
+                    "entregues na ordem e respondidos ao cliente. Desmarque e\n"
+                    "marque o cenário para recomeçar.")
+
+
+def encerrado(st):
+    """Cenário didático que já terminou: a simulação fica parada até desmarcá-lo."""
+    return st.scenarios.get(KEY_1, False) and st.single_demo == 4
+
+
 def inversions(st, nid):
     """{outro nó: [(a, b), ...]}: pares que nid aplicou como a, b e o outro como b, a."""
     def seq(n):
-        pos = {}
-        for i, e in enumerate(st.node_log.get(n, [])):
-            pos[e["label"]] = (i, e)          # cross-op em dois grupos do nó: vale a última
-        return [e for _, e in sorted(pos.values(), key=lambda t: t[0])]
+        return st.node_log.get(n, [])
 
     mine, out = seq(nid), {}
     for other in st.node_log:

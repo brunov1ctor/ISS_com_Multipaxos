@@ -16,9 +16,7 @@ package request
 
 import (
 	"encoding/binary"
-	"fmt"
 	"hash/crc32"
-	"sort"
 	"strings"
 	"sync"
 
@@ -187,11 +185,6 @@ type Request struct {
 	// When a verifier has verified the request's signature, it writes it to this channel in order to notify the
 	// batch verification method that the verification of this request finished.
 	VerifiedChan chan *Request
-
-	// CROSS-OP SUPPORT (atomic multicast)
-	// OpID: identificador determinístico da operação
-	OpID string
-
 }
 
 // SetGroupMembersGetter configura getter de membros de grupo (injected by orderer)
@@ -257,9 +250,6 @@ func AddDirectToBucket(reqMsg *pb.ClientRequest) {
 		Next:     nil,
 		Prev:     nil,
 	}
-	if len(reqMsg.TouchedGroups) > 0 {
-		req.OpID = GenerateOpID(reqMsg)
-	}
 
 	clID := reqMsg.RequestId.ClientId
 	clSN := reqMsg.RequestId.ClientSn
@@ -273,11 +263,7 @@ func AddDirectToBucket(reqMsg *pb.ClientRequest) {
 	bucket.reqIndex[reqID] = req
 	bucket.append(req)
 	if bucket.Group != nil {
-		if len(reqMsg.TouchedGroups) > 1 {
-			bucket.Group.RequestAddedCrossOp()
-		} else {
-			bucket.Group.RequestAdded()
-		}
+		bucket.Group.RequestAdded()
 	}
 	bucket.Unlock()
 }
@@ -295,20 +281,8 @@ func ReplicaMapper(payload []byte) []uint32 {
 			return []uint32{firstGroup()}
 		}
 		return []uint32{keyToGroup(parts[1])}
-	case "RANGE":
-		if len(parts) < 3 {
-			return []uint32{firstGroup()}
-		}
-		return rangeToGroups(parts[1], parts[2])
-	case "TX":
-		if len(parts) < 2 {
-			return []uint32{firstGroup()}
-		}
-		return keysToGroups(strings.Split(parts[1], ","))
-	// Verbos da API de cliente (clientlib, ver request/command.go), só usados quando o
-	// cliente NÃO escolheu grupo explicitamente (TouchedGroups vazio) -- mesmo mapeamento
-	// por hash que GET/PUT/TX já usam. APITRANSFER não entra aqui: sempre vem com
-	// TouchedGroups explícito (ver clientlib.Transfer), nunca depende do hash automático.
+	// Verbos da API de cliente (clientlib, ver request/command.go), quando o cliente não
+	// escolheu o grupo: mesmo mapeamento por hash de GET/PUT.
 	case "APIPUT", "APIGET", "APIDELETE":
 		if len(parts) < 2 {
 			return []uint32{firstGroup()}
@@ -326,33 +300,6 @@ func keyToGroup(key string) uint32 {
 		return firstGroup()
 	}
 	return gs[crc32.ChecksumIEEE([]byte(key))%uint32(len(gs))]
-}
-
-// rangeToGroups: os grupos entre as posições das duas pontas, na ordem da lista.
-func rangeToGroups(start, end string) []uint32 {
-	gs := groups()
-	a, _ := groupIndex(keyToGroup(start))
-	b, _ := groupIndex(keyToGroup(end))
-	if a < 0 || b < 0 {
-		return []uint32{firstGroup()}
-	}
-	if a > b {
-		a, b = b, a
-	}
-	return append([]uint32{}, gs[a:b+1]...)
-}
-
-func keysToGroups(keys []string) []uint32 {
-	seen := make(map[uint32]struct{})
-	for _, k := range keys {
-		seen[keyToGroup(k)] = struct{}{}
-	}
-	groups := make([]uint32, 0, len(seen))
-	for g := range seen {
-		groups = append(groups, g)
-	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i] < groups[j] })
-	return groups
 }
 
 // GetGroupMembersGetter retorna getter de membros (para watchdog)
@@ -381,23 +328,7 @@ func AddReqMsg(reqMsg *pb.ClientRequest) *Request {
 		Prev:     nil,
 	}
 	
-	// MultiPaxos: Campos adicionais (só preenchidos se existirem)
-	if len(reqMsg.TouchedGroups) > 0 {
-		req.OpID = GenerateOpID(reqMsg)
-	}
-	
 	return Add(req)
-}
-
-// GenerateOpID cria identificador determinístico para operação
-func GenerateOpID(req *pb.ClientRequest) string {
-	buffer := make([]byte, 0, 8+len(req.Payload))
-	// ClientID (4 bytes) + ClientSn (4 bytes)
-	id := RequestIDToBytes(req)
-	buffer = append(buffer, id...)
-	buffer = append(buffer, req.Payload...)
-	hash := crypto.Hash(buffer)
-	return fmt.Sprintf("%x", hash[:16]) // 16 bytes = 32 hex chars
 }
 
 // Adds a request received as a protobuf message to the appropriate buffer and bucket.
@@ -599,11 +530,6 @@ func GetBucketNr(req *pb.ClientRequest) int {
 	}
 	
 	return b
-}
-
-// IsMultiGroupRequest verifica se request toca múltiplos grupos (precisa atomic global order)
-func IsMultiGroupRequest(req *pb.ClientRequest) bool {
-	return len(req.TouchedGroups) > 1
 }
 
 // Returns the request buffer associated with a client ID.

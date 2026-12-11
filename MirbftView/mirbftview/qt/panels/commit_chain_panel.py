@@ -1,8 +1,7 @@
 """CommitChainPanel — o log replicado como GRADE: posição SN = linha * stride + coluna.
 
-Igual ao "Partitioning the log" do ISS, mas entre os grupos de dados: o SN de um grupo g
-(0-based, ver EpochManager.data_group_ids) é idx, idx+stride, idx+2*stride... (entrelaçado),
-onde stride = nº de grupos de dados. Cada nó aplica esses SNs em ordem, só dos seus grupos
+Igual ao "Partitioning the log" do ISS, mas entre os grupos de dados: o grupo g (0..N-1) usa
+os SNs g, g+N, g+2N... (entrelaçado), onde N = nº de grupos de dados. Cada nó aplica esses SNs em ordem, só dos seus grupos
 (engine/node_log.py). Uma posição vazia é um SN ainda não decidido.
 """
 
@@ -172,11 +171,11 @@ class CommitChainPanel(QWidget):
 
         p.setPen(QColor(C["green"]))
         p.setFont(QFont("Segoe UI", 9, QFont.Bold))
-        p.drawText(QRectF(10, 4, 350, 16), Qt.AlignLeft, "⛓ Cadeia de Commits (Log Replicado)")
+        p.drawText(QRectF(10, 4, 350, 16), Qt.AlignLeft, "Cadeia de Commits (Log Replicado)")
         p.setPen(QColor(C["text3"]))
         p.setFont(QFont("Segoe UI", 6))
         p.drawText(QRectF(10, 18, w - 20, 12), Qt.AlignLeft,
-                   "posição = SN (linha × nº de grupos de dados + coluna) | vazio = SN ainda não decidida")
+                   "SN = linha × nº de grupos + coluna | vazio = não decidido | ⊥ NOP = SN decidido sem pedidos")
 
         history = self.sim.commit_history
         by_sn = self._by_sn()
@@ -200,13 +199,14 @@ class CommitChainPanel(QWidget):
             gid = self._gid_of_col(col)
             gc_ = QColor(GROUP_COLORS[gid % len(GROUP_COLORS)]) if gid is not None else QColor(GROUP_COLORS[0])
             p.setPen(gc_)
-            label = f"G{gid}"
+            label = f"G{gid}" if gid is not None else ""
             p.drawText(QRectF(x_of(col), 30, cw, 12), Qt.AlignCenter, label)
 
         # Grade rolável, recortada abaixo do cabeçalho
         p.save()
         p.setClipRect(QRectF(0, _TOP - 2, w, h - _TOP + 2))
-        active = {hist[-1]["sn"]: hist[-1]["inst"] for hist in self.sim.sn_history.values() if hist}
+        # Todos os SNs abertos de cada grupo (a janela deixa mais de um em andamento).
+        active = {e["sn"]: e["inst"] for hist in self.sim.sn_history.values() for e in hist}
         self._cells = {}
         last_sn = history[-1]["sn"] if history else -1
         for sn in range(rows * stride):
@@ -297,13 +297,11 @@ class CommitChainPanel(QWidget):
             p.setPen(QPen(gc, 2))
             p.drawPath(gp)
 
-        if entry["is_cross"]:
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#D500F9"))
-            p.drawEllipse(QPointF(rect.right() - 8, rect.y() + 8), 5, 5)
-            p.setPen(QColor(255, 255, 255, 220))
-            p.setFont(QFont("Segoe UI", 5, QFont.Bold))
-            p.drawText(QRectF(rect.right() - 13, rect.y() + 3, 10, 10), Qt.AlignCenter, "X")
+        # Líder deste SN: com Simple ele muda de um SN para o outro.
+        p.setPen(QColor(C["gold"]))
+        p.setFont(QFont("Segoe UI", 7, QFont.Bold))
+        p.drawText(QRectF(rect.right() - 30, rect.y() + 3, 26, 12),
+                   Qt.AlignRight | Qt.AlignVCenter, f"#{entry['leader']}")
 
         p.setPen(QColor(C["text"]))
         p.setFont(QFont("Consolas", 9, QFont.Bold))
@@ -313,11 +311,11 @@ class CommitChainPanel(QWidget):
         p.setPen(lc)
         p.setFont(QFont("Segoe UI", 7, QFont.Bold))
         p.drawText(QRectF(rect.x(), rect.y() + 33, rect.width(), 12), Qt.AlignCenter,
-                   f"{n} ped. · N{entry['leader']}" if n else f"NOP · N{entry['leader']}")
+                   f"{n} ped. · N{entry['leader']}" if n else f"⊥ NOP · N{entry['leader']}")
 
     def _draw_items(self, p, rect, entry, lc):
         """Os pedidos DENTRO do batch desta SN, como pastilhas com o comando, numa linha só (o que
-        não couber vira … ou +N). Cross-op em magenta com estrela: aparece em todos os grupos que toca."""
+        não couber vira … ou +N)."""
         items = entry.get("items") or []
         if not items:
             return
@@ -326,7 +324,7 @@ class CommitChainPanel(QWidget):
         h, gap = 12, 3
         avail = rect.width() - 10
         cap = avail if len(items) == 1 else (avail - 16 - gap) / 2
-        texts = [fm.elidedText(("★" if it["cross"] else "") + (command_summary(it.get("payload", "")) or it["label"]),
+        texts = [fm.elidedText(command_summary(it.get("payload", "")) or it["label"],
                                Qt.ElideRight, int(cap - 6)) for it in items]
         widths = [fm.horizontalAdvance(t) + 6 for t in texts]
         shown, used = 0, 0
@@ -342,14 +340,13 @@ class CommitChainPanel(QWidget):
         y = rect.y() + 18
         p.setFont(font)
         for it, t, w in zip(items[:shown], texts[:shown], widths[:shown]):
-            cross = it["cross"]
-            col = QColor("#D500F9") if cross else QColor(it.get("color") or lc)
+            col = QColor(it.get("color") or lc)
             col.setAlpha(230)
             r = QRectF(x, y, w, h)
-            p.setPen(QPen(QColor(255, 255, 255, 190), 1.0) if cross else Qt.NoPen)
+            p.setPen(Qt.NoPen)
             p.setBrush(col)
             p.drawRoundedRect(r, 3, 3)
-            p.setPen(QColor(255, 255, 255) if cross else QColor(10, 14, 24))
+            p.setPen(QColor(10, 14, 24))
             p.drawText(r, Qt.AlignCenter, t)
             x += w + gap
         if hidden:
@@ -365,9 +362,8 @@ class CommitChainPanel(QWidget):
             f"Checkpoint: {entry['checkpoint_idx']}",
             f"Digest: {entry['hash']}",
             f"Pedidos no batch: {entry.get('n', '?')}",
-            *[f"  {it['label']}  {command_summary(it.get('payload', ''))}" + ("  (cross)" if it["cross"] else "")
+            *[f"  {it['label']}  {command_summary(it.get('payload', ''))}"
               for it in (entry.get("items") or [])[:6]],
-            f"Cross-group: {'Sim' if entry['is_cross'] else 'Nao'}",
             "Quorum: atingido ✓",
         ]
         p.setFont(QFont("Segoe UI", 7))

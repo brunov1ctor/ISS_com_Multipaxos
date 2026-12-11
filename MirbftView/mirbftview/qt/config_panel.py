@@ -13,7 +13,6 @@ from PySide6.QtCore import Qt, Signal
 
 from mirbftview.qt.theme import C
 from mirbftview.qt.simulation import Simulation, Node, Client, Group
-from mirbftview.protocol.types import parse_cross_op_group_weights
 
 
 _PRESETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "presets")
@@ -22,7 +21,7 @@ _PRESETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".
 _GROUPS_YML = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "..", "..", "mirbft", "config", "groups.yml")
 
-# Uma linha por grupo: "1: 0, 1, 2" (também aceita "G1:" e "1: [0, 1, 2]" e comentário no fim).
+# Uma linha por grupo: "0: 0, 1, 2" (também aceita "G0:" e "0: [0, 1, 2]" e comentário no fim).
 _GROUP_LINE = re.compile(r"^\s*G?(\d+)\s*:\s*\[?\s*([\d\s,]+?)\s*\]?\s*(#.*)?$")
 
 
@@ -30,7 +29,7 @@ def parse_groups_text(text: str, num_nodes: int):
     """Converte o texto do campo de grupos em {id: [nós]}.
 
     Devolve (groups, erro). Regras espelham o que o código real assume: ids de
-    grupos de dados sequenciais 1..N (keyToGroup usa 1 + crc % N), >= 2 membros
+    grupos de dados sequenciais 0..N-1 (keyToGroup usa crc % N), >= 2 membros
     por grupo e nós existentes.
     """
     groups: dict[int, list[int]] = {}
@@ -56,8 +55,8 @@ def parse_groups_text(text: str, num_nodes: int):
         groups[gid] = members
     if not groups:
         return None, "Nenhum grupo definido"
-    if sorted(groups) != list(range(1, len(groups) + 1)):
-        return None, "Ids de grupo devem ser 1..N sem buracos"
+    if sorted(groups) != list(range(len(groups))):
+        return None, "Ids de grupo devem ser 0..N-1 sem buracos"
     return groups, ""
 
 _BUILTIN_PRESETS = {
@@ -71,7 +70,6 @@ _BUILTIN_PRESETS = {
         "num_buckets": 3,
         "segment_length": 4,
         "checkpoint_interval": 4,
-        "cross_op_pct": 0,
         "view_change_timeout": 60000,
     },
     "Padrao ISS (4 grupos, 5 nos)": {
@@ -85,7 +83,6 @@ _BUILTIN_PRESETS = {
         "num_buckets": 16,
         "segment_length": 16,
         "checkpoint_interval": 80,
-        "cross_op_pct": 30,
         "view_change_timeout": 60000,
     },
 
@@ -257,11 +254,11 @@ class ConfigPanel(QWidget):
         self._batch_timeout.setValue(5)
         self._batch_timeout.setSuffix(" s")
         layout.addLayout(_row("Batch Timeout:", self._batch_timeout))
-        # Segundos SIMULADOS: o líder espera o batch encher (BatchSize) ou este tempo vencer;
-        # uma cross-op acorda o corte na hora. O contador aparece em "SNs por grupo".
+        # Segundos SIMULADOS: o líder espera o batch encher (BatchSize) ou este tempo vencer.
+        # O contador aparece em "SNs por grupo".
         self._batch_timeout.setToolTip(
             "Tempo simulado que o lider espera pedidos antes de cortar o batch "
-            "(o BatchSize enchendo ou uma cross-op cortam antes).")
+            "(o BatchSize enchendo corta antes).")
 
         self._num_buckets = _NoScrollSpinBox()
         self._num_buckets.setRange(1, 1024)
@@ -280,31 +277,6 @@ class ConfigPanel(QWidget):
         self._checkpoint_interval.setRange(1, 1024)
         self._checkpoint_interval.setValue(80)
         layout.addLayout(_row("Intervalo (commits):", self._checkpoint_interval))
-
-        # Workload
-        layout.addWidget(_section("Workload"))
-
-        self._cross_op_pct = _NoScrollSpinBox()
-        self._cross_op_pct.setRange(0, 100)
-        self._cross_op_pct.setValue(30)
-        self._cross_op_pct.setSuffix(" %")
-        layout.addLayout(_row("CrossOpRatio (% TX):", self._cross_op_pct))
-        ratio_hint = _label("% de pedidos cross-group (TX K1,K2..). 0 = so single-group "
-                            "(GET). Sweep do script: 5, 10, 20, 50, 75.")
-        ratio_hint.setWordWrap(True)
-        layout.addWidget(ratio_hint)
-
-        self._cross_weights = QLineEdit("2:100")
-        self._cross_weights.setMinimumHeight(28)
-        self._cross_weights.setStyleSheet(
-            f"background: rgba(10,16,30,0.7); color: {C['text']}; font-size: 10pt;"
-            f" border: 1px solid rgba(255,255,255,0.15); border-radius: 6px; padding: 2px 6px;"
-        )
-        layout.addLayout(_row("CrossOpGroupWeights:", self._cross_weights))
-        weights_hint = _label("grupos:peso,... = quantas chaves/grupos cada TX tem. "
-                              "Ex.: 2:100 (sempre 2) ou 2:70,3:25,4:5.")
-        weights_hint.setWordWrap(True)
-        layout.addWidget(weights_hint)
 
         # Rede
         layout.addWidget(_section("Rede"))
@@ -379,7 +351,7 @@ class ConfigPanel(QWidget):
     def _groups_text_from_sim(self) -> str:
         """Distribuicao atual dos grupos de dados, no formato do campo de texto."""
         return "\n".join(f"{g.id}: {', '.join(str(m) for m in g.members)}"
-                         for g in self.sim.groups if g.id != 0)
+                         for g in self.sim.groups)
 
     def _import_groups_yml(self):
         path = os.path.normpath(_GROUPS_YML)
@@ -420,14 +392,14 @@ class ConfigPanel(QWidget):
         self.sim.nodes = [Node(i, f"N{i}", []) for i in range(num_nodes)]
         self.sim.clients = [Client(i, f"Client {i}") for i in range(num_clients)]
 
-        self.sim.groups = [Group(0, "(sem uso)", [])]   # mantém groups[gid] indexado pelo id
-        for g in range(1, num_groups + 1):
+        self.sim.groups = []   # groups[gid] indexado pelo id (0..N-1)
+        for g in range(num_groups):
             if custom is not None:
                 members = list(custom[g])
             else:
                 members = []
                 for j in range(nodes_per_group):
-                    nid = ((g - 1) * nodes_per_group + j) % num_nodes
+                    nid = (g * nodes_per_group + j) % num_nodes
                     members.append(nid)
                 members = list(dict.fromkeys(members))
                 if len(members) < 2:
@@ -437,23 +409,13 @@ class ConfigPanel(QWidget):
                 if g not in self.sim.nodes[nid].groups:
                     self.sim.nodes[nid].groups.append(g)
 
-        weights_spec = self._cross_weights.text().strip() or "2:100"
-        # O parser do Go ignora entradas ruins e cai em "2:100" em silêncio; aqui avisamos.
-        entries = [re.fullmatch(r"\s*(\d+)\s*:\s*(\d+)\s*", p) for p in weights_spec.split(",")]
-        if not any(m and int(m.group(1)) >= 2 and int(m.group(2)) > 0 for m in entries):
-            self._status.setText("CrossOpGroupWeights invalido (ex.: 2:70,3:25,4:5; "
-                                 "minimo 2 grupos e peso > 0)")
-            return
-
         self.sim.apply_config(
             leader_policy=self._leader_policy.currentText(),
-            cross_op_group_weights=weights_spec,
             num_buckets=self._num_buckets.value(),
             segment_length=self._segment_length.value(),
             batch_size=self._batch_size.value(),
             batch_timeout_ticks=self._batch_timeout.value() * 62,
             checkpoint_interval=self._checkpoint_interval.value(),
-            cross_op_pct=self._cross_op_pct.value() / 100.0,
             view_change_timeout=self._view_change_timeout.value() // 16,
         )
 
@@ -482,8 +444,6 @@ class ConfigPanel(QWidget):
             "num_buckets": self._num_buckets.value(),
             "segment_length": self._segment_length.value(),
             "checkpoint_interval": self._checkpoint_interval.value(),
-            "cross_op_pct": self._cross_op_pct.value(),
-            "cross_op_group_weights": self._cross_weights.text(),
             "view_change_timeout": self._view_change_timeout.value(),
         }
 
@@ -499,8 +459,6 @@ class ConfigPanel(QWidget):
         self._num_buckets.setValue(cfg.get("num_buckets", 16))
         self._segment_length.setValue(cfg.get("segment_length", 16))
         self._checkpoint_interval.setValue(cfg.get("checkpoint_interval", 80))
-        self._cross_op_pct.setValue(cfg.get("cross_op_pct", 30))
-        self._cross_weights.setText(cfg.get("cross_op_group_weights", "2:100"))
         self._view_change_timeout.setValue(cfg.get("view_change_timeout", 60000))
 
     def _load_preset(self, name: str):

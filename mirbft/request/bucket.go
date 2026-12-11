@@ -500,35 +500,3 @@ func (r *Request) log() *zerolog.Event {
 	}
 }
 
-
-// RemoveFirstSingleGroup remove até n requests single-group do bucket
-// ATTENTION: Bucket must be LOCKED when calling this method
-func (b *Bucket) RemoveFirstSingleGroup(n int, dest []*Request) []*Request {
-	r := b.FirstRequest
-	for r != nil && n > 0 {
-		next := r.Next
-		if len(r.Msg.TouchedGroups) <= 1 {
-			dest = append(dest, r)
-			b.removeNoLock(r)
-			n--
-		}
-		r = next
-	}
-	return dest
-}
-
-
-// FindAllCrossOps returns all cross-ops in the bucket (TouchedGroups > 1).
-// ATTENTION: Bucket must be LOCKED when calling this method.
-func (b *Bucket) FindAllCrossOps() []*Request {
-	var result []*Request
-	r := b.FirstRequest
-	for r != nil {
-		if len(r.Msg.TouchedGroups) > 1 {
-			result = append(result, r)
-		}
-		r = r.Next
-	}
-	return result
-}
-

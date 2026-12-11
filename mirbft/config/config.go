@@ -19,11 +19,7 @@ import (
 	logger "github.com/rs/zerolog/log"
 	"gopkg.in/yaml.v2"
 
-	"fmt"
-	"hash/crc32"
 	"io/ioutil"
-	"strconv"
-	"strings"
 	"time"
 )
 
@@ -111,8 +107,6 @@ type configuration struct {
 	ClientPubKeyFile     string `yaml:"ClientPubKeyFile"`    // Key for client request verification.
 	ClientPrivKeyFile    string `yaml:"ClientPrivKeyFile"`   // Key for client request verification.
 	PrecomputeRequests   bool   `yaml:"PrecomputeRequests"`  // Pre-compute (and sign, if applicable) all requests at a client before starting to submit.
-	CrossOpRatio         int    `yaml:"CrossOpRatio"`        // Percentage (0-100) of client requests that are cross-group (TX K1,K2) instead of single-group (GET K).
-	CrossOpGroupWeights  string `yaml:"CrossOpGroupWeights"` // Weights "groups:weight,groups:weight,..." for how many distinct groups a cross-op touches (e.g. "2:70,3:25,4:5"). Empty/unset defaults to "2:100" (always 2 groups, current behavior).
 
 	// OverloadGroupOverride força GroupId/TouchedGroups de toda requisição gerada por
 	// client.go pro grupo apontado, em vez de deixar nil (roteamento automático por hash no
@@ -122,20 +116,20 @@ type configuration struct {
 	// nil é o único jeito de dizer "desligado".
 	OverloadGroupOverride *uint32 `yaml:"-"`
 
-	// ApiWorkingSetSize > 0 liga o modo "overload --api": em vez do payload sintético de
-	// sempre (GET/TX, que nunca toca GroupState.data), createRequest gera tráfego real da API
+	// ApiWorkingSetSize > 0 liga o modo "overload --chaves": em vez do payload sintético de
+	// sempre (GET, que nunca toca GroupState.data), createRequest gera tráfego real da API
 	// (APIPUT/APIGET/APIDELETE). Uma fase de semeadura grava ApiWorkingSetSize chaves via
 	// APIPUT antes do laço de envio normal (fora da janela medida); depois, cada requisição
 	// escolhe uma chave DENTRE AS JÁ SEMEADAS (seqNr % ApiWorkingSetSize) -- found=true
 	// garantido de verdade, nunca por acaso. Nunca vem de config.yml, mesmo padrão de
-	// OverloadGroupOverride (setado em memória só pelo comando "overload ... --api", ver
+	// OverloadGroupOverride (setado em memória só pelo comando "overload ... --chaves", ver
 	// apimode.go).
 	ApiWorkingSetSize int
 
 	// ApiWriteRatio/ApiDeleteRatio (0-100): proporção da FASE MEDIDA que é PUT (sobrescreve
 	// uma chave já semeada -- nunca cria chave nova, pra não misturar "custo de operação" com
 	// "custo do dataset crescer") / DELETE. O restante é GET. Mesma lógica de decisão
-	// determinística por seqNr que CrossOpRatio já usa (sem aleatoriedade real).
+	// determinística por seqNr (sem aleatoriedade real).
 	ApiWriteRatio  int
 	ApiDeleteRatio int
 
@@ -144,11 +138,13 @@ type configuration struct {
 	RequestInputChannelBuffer int    `yaml:"RequestInputChannelBuffer"`
 	BatchVerifier             string `yaml:"BatchVerifier"`
 
-	// Proxy fixo para cross-ops no cliente de benchmark
-	CrossOpProxyNodeID int32 `yaml:"CrossOpProxyNodeID"` // Node ID that receives every cross-op from the benchmark client. -1 = any node.
+	// Proxy fixo do cliente de benchmark: nó que recebe todos os pedidos. -1 = qualquer nó.
+	ProxyNodeID int32 `yaml:"ProxyNodeID"`
 
-	// Maximum size (bytes) of a cross-op batch proposed by CutBatchWithMode. 0 (or unset) falls back to 32KB.
-	CrossOpBatchMaxBytes int `yaml:"CrossOpBatchMaxBytes"`
+	// Carga desigual no cliente de benchmark: HotGroupPct% dos pedidos vão ao primeiro grupo
+	// e o resto aos demais. SkewNumGroups = número de grupos do groups.yml. 0 = chaves uniformes.
+	HotGroupPct   int `yaml:"HotGroupPct"`
+	SkewNumGroups int `yaml:"SkewNumGroups"`
 
 	// MultiPaxos: quantos SNs cada grupo (ou o broadcast) mantém em andamento ao mesmo tempo. 0 vira 2.
 	MaxInFlightSNs int `yaml:"MaxInFlightSNs"`
@@ -164,6 +160,8 @@ func LoadFile(configFileName string) {
 		logger.Fatal().Err(err).Str("configFileName", configFileName).Msg("Could not read config file.")
 	}
 
+	// Sem ProxyNodeID no arquivo, nenhum proxy fixo.
+	Config.ProxyNodeID = -1
 	err = yaml.Unmarshal(f, &Config)
 	if err != nil {
 		logger.Fatal().Err(err).Str("configFileName", configFileName).Msg("Could not unmarshal config file.")
@@ -221,25 +219,17 @@ func LoadFile(configFileName string) {
 	logger.Debug().Int("RequestHandlerThreads", Config.RequestHandlerThreads).Msg("Config")
 	logger.Debug().Int("RequestInputChannelBuffer", Config.RequestInputChannelBuffer).Msg("Config")
 	logger.Debug().Str("BatchVerifier", Config.BatchVerifier).Msg("Config")
-	logger.Debug().Int32("CrossOpProxyNodeID", Config.CrossOpProxyNodeID).Msg("Config")
-	logger.Debug().Int("CrossOpBatchMaxBytes", Config.CrossOpBatchMaxBytes).Msg("Config")
-	logger.Debug().Int("CrossOpRatio", Config.CrossOpRatio).Msg("Config")
-	logger.Debug().Str("CrossOpGroupWeights", Config.CrossOpGroupWeights).Msg("Config")
+	logger.Debug().Int32("ProxyNodeID", Config.ProxyNodeID).Msg("Config")
 
 	Config.LoggingLevel = setLoggingLevel(Config.LoggingLevelStr)
 
 	Config.BatchTimeout = time.Duration(Config.BatchTimeoutMs) * time.Millisecond
 	Config.ViewChangeTimeout = time.Duration(Config.ViewChangeTimeoutMs) * time.Millisecond
 
-	if Config.CrossOpBatchMaxBytes <= 0 {
-		Config.CrossOpBatchMaxBytes = 32 * 1024
-	}
 	if Config.MaxInFlightSNs <= 0 {
 		Config.MaxInFlightSNs = 2
 	}
 	logger.Info().Int("MaxInFlightSNs", Config.MaxInFlightSNs).Msg("Config")
-
-	parseCrossOpGroupWeights(Config.CrossOpGroupWeights)
 }
 
 func setLoggingLevel(level string) zerolog.Level {
@@ -258,64 +248,4 @@ func setLoggingLevel(level string) zerolog.Level {
 		logger.Fatal().Msg("Unsupported logging level")
 	}
 	return zerolog.NoLevel
-}
-
-// crossOpGroupWeight is one "N groups : weight" entry of CrossOpGroupWeights, with
-// threshold holding the cumulative weight up to and including this entry.
-type crossOpGroupWeight struct {
-	groups    int
-	threshold uint32
-}
-
-var crossOpGroupCumulative []crossOpGroupWeight
-var crossOpGroupTotalWeight uint32
-
-// parseCrossOpGroupWeights parses a spec like "2:70,3:25,4:5" into cumulative weight
-// ranges used by PickCrossOpGroupCount. An empty spec (or one with no valid entries)
-// falls back to "2:100", matching the pre-existing behavior of every cross-op always
-// touching exactly 2 groups. Entries with fewer than 2 groups or non-positive weight
-// are ignored, since touching fewer than 2 groups would not be a cross-op at all.
-func parseCrossOpGroupWeights(spec string) {
-	var cumulative uint32
-	var parsed []crossOpGroupWeight
-	for _, part := range strings.Split(spec, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		kv := strings.SplitN(part, ":", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		groups, errG := strconv.Atoi(strings.TrimSpace(kv[0]))
-		weight, errW := strconv.Atoi(strings.TrimSpace(kv[1]))
-		if errG != nil || errW != nil || groups < 2 || weight <= 0 {
-			continue
-		}
-		cumulative += uint32(weight)
-		parsed = append(parsed, crossOpGroupWeight{groups: groups, threshold: cumulative})
-	}
-	if len(parsed) == 0 {
-		parsed = []crossOpGroupWeight{{groups: 2, threshold: 1}}
-		cumulative = 1
-	}
-	crossOpGroupCumulative = parsed
-	crossOpGroupTotalWeight = cumulative
-}
-
-// PickCrossOpGroupCount deterministically picks how many distinct groups the cross-op
-// with the given client sequence number should touch, according to CrossOpGroupWeights.
-// Deterministic (hash of seqNr, not real randomness) so that, like CrossOpRatio itself,
-// the same configuration always reproduces the same distribution across repeated
-// experiments, and the choice here doesn't correlate with the CrossOpRatio check
-// (which uses seqNr directly, not a hash of it).
-func PickCrossOpGroupCount(seqNr int32) int {
-	h := crc32.ChecksumIEEE([]byte(fmt.Sprintf("crossopgroups-%d", seqNr)))
-	pick := h % crossOpGroupTotalWeight
-	for _, w := range crossOpGroupCumulative {
-		if pick < w.threshold {
-			return w.groups
-		}
-	}
-	return crossOpGroupCumulative[len(crossOpGroupCumulative)-1].groups
 }

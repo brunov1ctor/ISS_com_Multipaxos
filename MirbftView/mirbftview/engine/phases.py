@@ -14,7 +14,6 @@ from mirbftview.engine.state import SimState
 
 BUCKET_ENTER_TICKS = 20   # animação de entrada de um pedido no bucket
 BUCKET_LEAVE_TICKS = 34   # animação de saída (corte do batch)
-CROSS_PULSE_TICKS = 90    # pulso da célula quando chega uma cross-op
 TICKS_PER_SEC = 62        # 1 s simulado = 62 ticks (~16 ms cada) na velocidade 1x
 
 
@@ -43,8 +42,6 @@ def bucket_add(st, node_id, bucket_id, label, meta):
     lists[bucket_id].append(label)
     st.bucket_born[(node_id, bucket_id, label)] = st.tick_count
     st.bucket_meta.setdefault(label, dict(meta))
-    if meta.get("cross"):
-        st.cross_pulse[(node_id, bucket_id)] = st.tick_count
     st.visual_events.append({"type": "bucket_in", "bucket": bucket_id, "node": node_id, "ttl": 18})
 
 
@@ -66,57 +63,25 @@ def bucket_remove(st, node_id, items):
             st.bucket_meta.pop(label, None)
 
 
-def _take_singles(st, bucket, n):
-    """RemoveFirstSingleGroup: tira até n pedidos single-group do início do bucket."""
-    taken = []
-    i = 0
-    while i < len(bucket) and len(taken) < n:
-        if st.bucket_meta.get(bucket[i], {}).get("cross"):
-            i += 1
-            continue
-        taken.append(bucket.pop(i))
-    return taken
-
-
-def _cut_items(st, leader, gid, skip_cross=False):
+def _cut_items(st, leader, gid):
     """CutBatch (bucketgroup.go) sobre os buckets DO LÍDER, sem timeout: corta o que houver.
-
-    1) cross-ops de TODOS os buckets do grupo, por ordem de bucket, vêm primeiro; se há alguma, o
-       batch é completado com single-group que já estão nos buckets (sem esperar);
-    2) sem cross-op: initCut = tamanho/nº de buckets (ou total/nº de buckets se há menos
-       pedidos que o tamanho) de cada bucket, e depois completa em ordem de bucket.
-    Os pedidos saem da lista do bucket do líder agora (removeNoLock)."""
+    initCut = tamanho/nº de buckets (ou total/nº de buckets se há menos pedidos que o tamanho)
+    de cada bucket, e depois completa em ordem de bucket. Os pedidos saem da lista do bucket
+    do líder agora (removeNoLock)."""
     lists = node_buckets(st, leader)
     bids = st.epoch_mgr.buckets_of_group(gid)
     size = max(int(st.batch_size), 1)
-    meta = st.bucket_meta
+    total = sum(len(lists[b]) for b in bids)
+    if total == 0:
+        return []
+    init = size // len(bids) if size <= total else total // len(bids)
     batch = []
-    cross = [] if skip_cross else [
-        (b, l) for b in bids for l in lists[b] if meta.get(l, {}).get("cross")]
-    for b, l in cross:
+    for b in bids:
+        batch += [(b, lists[b].pop(0)) for _ in range(min(init, len(lists[b])))]
+    for b in bids:
         if len(batch) >= size:
             break
-        lists[b].remove(l)
-        batch.append((b, l))
-    if batch:
-        remaining = size - len(batch)
-        for b in bids:
-            if remaining <= 0:
-                break
-            taken = _take_singles(st, lists[b], remaining)
-            batch += [(b, l) for l in taken]
-            remaining -= len(taken)
-    else:
-        total = sum(len(lists[b]) for b in bids)
-        if total == 0:
-            return []
-        init = size // len(bids) if size <= total else total // len(bids)
-        for b in bids:
-            batch += [(b, l) for l in _take_singles(st, lists[b], init)]
-        for b in bids:
-            if len(batch) >= size:
-                break
-            batch += [(b, l) for l in _take_singles(st, lists[b], size - len(batch))]
+        batch += [(b, lists[b].pop(0)) for _ in range(min(size - len(batch), len(lists[b])))]
     return batch
 
 
@@ -133,7 +98,7 @@ def new_instance(st, gid):
     sn = st.epoch_mgr.next_sn_for(gid)
     st.epoch_mgr.advance(gid)
     leader = st.epoch_mgr.leader_for_group(gid, sn)
-    data_ids = [g.id for g in st.groups if g.id != 0]
+    data_ids = [g.id for g in st.groups]
     color = MSG_COLOR_POOL[data_ids.index(gid) % len(MSG_COLOR_POOL)]
     inst = RequestInfo(kind="instance", group_id=gid, sn=sn, leader=leader, ballot=0,
                        quorum=len(group.members) // 2 + 1, phase=Phase.PREPARE,
@@ -142,7 +107,6 @@ def new_instance(st, gid):
     inst._batch_items = []
     inst._wait_started = False   # o timer do CutBatch começa quando ele passa a esperar
     inst._wait_elapsed = 0.0     # ticks (ponderados pela velocidade) esperando pedidos
-    inst._cross_at_start = False
     inst._cut_reason = ""
     st.instances[gid] = inst
     st.active_requests.append(inst)
@@ -154,47 +118,27 @@ def new_instance(st, gid):
 
 
 def _queued(st, leader, bids):
-    """(pedidos single-group, cross-ops) nos buckets do líder para os buckets do grupo."""
+    """Pedidos nos buckets do líder para os buckets do grupo."""
     lists = node_buckets(st, leader)
-    singles = cross = 0
-    for b in bids:
-        for l in lists[b]:
-            if st.bucket_meta.get(l, {}).get("cross"):
-                cross += 1
-            else:
-                singles += 1
-    return singles, cross
+    return sum(len(lists[b]) for b in bids)
 
 
 def try_cut(st, inst):
     """ProposeIfDue -> CutBatch (bucketgroup.go) com a instância preparada.
 
     O timer começa quando o CutBatch passa a esperar (logo após o PROMISE) e a espera acaba
-    por: (a) cross-op já pronta no início -> corta na hora, cross-ops primeiro; (b) batch
-    cheio (BatchSize); (c) timeout, cortando o que houver; (d) uma cross-op que CHEGA durante
-    a espera acorda o CutBatch na hora (RequestAddedCrossOp): sai o que já estava acumulado
-    de single-group e a cross-op fica para o corte seguinte (se não havia nenhum single, ela
-    sai já). Devolve True se cortou."""
+    com o batch cheio (BatchSize) ou no timeout, cortando o que houver. Devolve True se cortou."""
     gid = inst.group_id
     bids = st.epoch_mgr.buckets_of_group(gid)
     size = max(int(st.batch_size), 1)
-    singles, cross = _queued(st, inst.leader, bids)
+    singles = _queued(st, inst.leader, bids)
 
     if not inst._wait_started:
         inst._wait_started = True
-        inst._cross_at_start = cross > 0
         inst._wait_elapsed = 0.0
 
     reason = ""
-    skip_cross = False
-    if cross and inst._cross_at_start:
-        reason = "cross-op pronta: corte imediato"
-    elif cross and singles:
-        reason = "cross-op chegou durante a espera: acordou o corte (single-group acumulados saem, a cross-op fica para o próximo)"
-        skip_cross = True
-    elif cross:
-        reason = "cross-op chegou durante a espera: acordou o corte"
-    elif singles >= size:
+    if singles >= size:
         reason = f"batch cheio ({singles}/{size})"
     elif inst._wait_elapsed >= st.batch_timeout_ticks:
         t = st.batch_timeout_ticks / TICKS_PER_SEC
@@ -204,12 +148,12 @@ def try_cut(st, inst):
         # Behind (sndeliver.go): o grupo ficou mais de uma janela atrás de outro grupo do
         # líder e segura a entrega por SN; CutBatch com espera 0.
         reason = f"G{gid} atrasado em relação aos outros grupos do Node {inst.leader}: corta já"
-    nop = bool(reason) and not singles and not cross
+    nop = bool(reason) and not singles
     if not reason:
         st.messages = []   # waitForRequests: a instância só espera (contador no painel de SNs)
         return False
 
-    items = [] if nop else _cut_items(st, inst.leader, gid, skip_cross=skip_cross)
+    items = [] if nop else _cut_items(st, inst.leader, gid)
     if not items and not nop:
         st.messages = []
         return False
@@ -228,19 +172,14 @@ def try_cut(st, inst):
         st.bucket_born.pop((inst.leader, b, l), None)
     inst.members = members
     inst.batch_requests = len(members)
-    crosses = [m for m in members if m.get("cross")]
-    inst.is_cross_group = bool(crosses)
-    inst.touched_groups = list(crosses[0].get("touched", [gid])) if crosses else [gid]
     inst.batch_digest = hashlib.sha256(
         (f"{inst.sn}:{gid}:" + ",".join(l for _, l in items)).encode()).hexdigest()[:12]
 
     for b in sorted({b for b, _ in items}):
         st.visual_events.append({"type": "batch_cut", "bucket": b, "node": inst.leader, "ttl": 20})
-    n_cross = len(crosses)
     if items:
         st.bucket_bubbles[items[0][0]] = {
             "text": (f"CutBatch()\n{len(items)} pedido(s)"
-                     + (f" ({n_cross} cross)" if n_cross else "")
                      + f"\ndigest={inst.batch_digest[:6]}"
                      + f"\n{reason}"),
             "color": "green", "ttl": bubble_ttl(st, 1.5), "node": inst.leader}
@@ -248,17 +187,16 @@ def try_cut(st, inst):
     st.phase = Phase.BATCH_CUT
     st.log_event(Phase.BATCH_CUT, "CutBatch",
                  f"G{gid} | Lider Node {inst.leader} | SN={inst.sn}\n"
-                 f"Batch: {len(items)} pedido(s), {n_cross} cross-op\n"
+                 f"Batch: {len(items)} pedido(s)\n"
                  f"Buckets usados: {sorted({b for b, _ in items})}\n"
                  f"Pedidos: {', '.join(l for _, l in items)}\n"
                  f"Digest: {inst.batch_digest}",
                  "gold")
     st.info_text = (
-        f"✂️ CutBatch — o líder junta os pedidos\n\n"
+        f"CutBatch — o líder junta os pedidos\n\n"
         f"Node {inst.leader} (líder de G{gid}, SN={inst.sn}) cortou\n"
         f"{len(items)} pedido(s) dos buckets {bids} do grupo:\n"
-        + ("• cross-ops primeiro\n" if n_cross else "")
-        + "• depois os single-group, em ordem de bucket\n\n"
+        + "em ordem de bucket.\n\n"
         f"Os pedidos saíram dos buckets do líder agora; nos\n"
         f"seguidores a cópia só sai quando o COMMIT chegar.\n\n"
         f"Motivo do corte: {reason}"
@@ -266,7 +204,7 @@ def try_cut(st, inst):
     st.messages = [Message(
         MsgType.CLIENT_REQUEST, inst.leader, inst.leader,
         label=f"CutBatch n={len(items)} d={inst.batch_digest[:6]}",
-        detail=f"size={len(items)} cross={n_cross}",
+        detail=f"size={len(items)}",
     )]
     return True
 
@@ -285,13 +223,12 @@ def resurrect_batch(st, inst, why):
     inst._batch_items = []
     inst.members = []
     inst.batch_requests = 0
-    inst.is_cross_group = False
     st.log_event(Phase.ACCEPT, "Batch RESURRECT",
                  f"G{inst.group_id} SN={inst.sn}: {why}\n"
                  f"{n} pedido(s) voltam ao inicio dos buckets do lider\n"
                  f"A instancia segue com batch vazio (NOP)", "orange")
     st.info_text = (
-        f"♻️ RESURRECT — {why}\n\n"
+        f"RESURRECT — {why}\n\n"
         f"Os {n} pedido(s) cortados voltam ao INÍCIO dos\n"
         f"buckets do líder (Batch.Resurrect) e serão\n"
         f"propostos por outra instância. Esta posição do log\n"
@@ -307,14 +244,8 @@ def phase_client_send(st: SimState):
     payload = ''.join(random.choices(string.ascii_uppercase + string.digits, k=12))
     payload_hash = hashlib.sha256(payload.encode()).hexdigest()[:16]
 
-    is_cross = st.scenarios.get('cross_group', False) or random.random() < st.cross_op_pct
-    if is_cross:
-        touched = [1, 2]
-    else:
-        touched = [random.choice([g.id for g in st.groups if g.id != 0])]
-    # Grupo primario (onde a request sera proposta via Paxos)
-    group_id = touched[0]
-    group = st.groups[group_id] if group_id < len(st.groups) else st.groups[1]
+    group_id = random.choice([g.id for g in st.groups])
+    group = st.groups[group_id] if group_id < len(st.groups) else st.groups[0]
     quorum = len(group.members) // 2 + 1
 
     # Lider da PROXIMA posicao do log deste grupo (multipaxosinstance.go:606:
@@ -339,8 +270,7 @@ def phase_client_send(st: SimState):
         leader=leader,
         ballot=0,
         quorum=quorum,
-        is_cross_group=is_cross,
-        touched_groups=touched,
+        touched_groups=[group_id],
         proxy_node=proxy_node,
     )
 
@@ -352,17 +282,16 @@ def phase_client_send(st: SimState):
                  f"{client.name} -> Node {proxy_node} (proxy)\n"
                  f"Payload: \"{payload}\" | Hash: {payload_hash[:8]}\n"
                  f"Grupo: G{group_id} membros={group.members}\n"
-                 f"Lider do grupo: Node {leader}\n"
-                 f"Cross-group: {'Sim' if is_cross else 'Nao'}",
+                 f"Lider do grupo: Node {leader}",
                  "orange")
 
     st.info_text = (
-        f"🔶 Um cliente enviou um pedido!\n\n"
+        f"Um cliente enviou um pedido!\n\n"
         f"Imagine que {client.name} é um usuário enviando\n"
         f"uma transação para o sistema.\n\n"
         f"O pedido vai para o Node {proxy_node} (o 'carteiro'\n"
         f"que recebe e encaminha ao responsável).\n\n"
-        f"{'⚡ Este pedido envolve MÚLTIPLOS grupos — precisa de coordenação extra.' if is_cross else '→ Pedido simples, envolve apenas 1 grupo.'}\n\n"
+        f"O pedido vai para um único grupo (G{group_id}).\n\n"
         f"─── Detalhes técnicos ───\n"
         f"Payload: \"{payload}\" | Hash: {payload_hash[:8]}\n"
         f"Grupo G{group_id} membros={group.members} | Líder: Node {leader}"
@@ -379,18 +308,17 @@ def phase_client_send(st: SimState):
 
 
 def phase_bucket_assign(st: SimState):
-    """O proxy encaminha o pedido a TODOS os membros de cada grupo tocado; cada membro faz
+    """O proxy encaminha o pedido a TODOS os membros do grupo; cada membro faz
     AddDirectToBucket no SEU bucket quando a cópia chega. Depois o pedido só espera nos
     buckets: quem o leva para um batch é a instância do grupo (try_cut)."""
     req = st.current_request
     label = request_label(req)
     src = req.proxy_node
-    dest_groups = req.touched_groups if len(req.touched_groups) > 1 else [req.group_id]
+    dest_groups = [req.group_id]
     bucket_of = {gid: st.epoch_mgr.get_request_bucket(req.client_id, req.client_sn, gid)
                  for gid in dest_groups}
     meta = {"color": req.color, "client_id": req.client_id, "client_sn": req.client_sn,
-            "proxy": src, "cross": len(req.touched_groups) > 1,
-            "touched": list(req.touched_groups), "payload": req.payload}
+            "proxy": src, "payload": req.payload}
 
     group = st.groups[req.group_id]
     inst = st.instances.get(req.group_id)
@@ -403,7 +331,7 @@ def phase_bucket_assign(st: SimState):
                     if inst else ""),
                  "gold")
     st.info_text = (
-        f"🪣 O pedido entra nos buckets\n\n"
+        f"O pedido entra nos buckets\n\n"
         f"O proxy (Node {src}) envia a cópia a TODOS os membros do\n"
         f"grupo G{req.group_id}: {group.members}\n"
         f"(sendToGroup/GroupForward). Cada um faz AddDirectToBucket\n"
@@ -415,12 +343,6 @@ def phase_bucket_assign(st: SimState):
         f"um batch é o líder da instância do grupo, quando ela estiver\n"
         f"preparada (PREPARE/PROMISE) e cortar (CutBatch)."
     )
-    if len(dest_groups) > 1:
-        st.info_text += (
-            f"\n\n─── Cross-group: uma cópia por grupo ───\n"
-            f"Toca {['G' + str(g) for g in dest_groups]}: cada grupo guarda a cópia no seu\n"
-            f"bucket e a leva para o batch da sua própria instância."
-        )
 
     st.messages = []
     for gid in dest_groups:
@@ -448,7 +370,7 @@ def phase_bucket_assign(st: SimState):
 def phase_prepare(st: SimState):
     """PREPARE — Fase 1a do MultiPaxos."""
     req = st.current_request
-    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[1]
+    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[0]
 
     st.phase = Phase.PREPARE
     st.log_event(Phase.PREPARE, "PREPARE (Fase 1a)",
@@ -458,13 +380,13 @@ def phase_prepare(st: SimState):
                  "phase_prepare")
 
     st.info_text = (
-        f"📋 PREPARE (Fase 1a) — O líder pede permissão\n\n"
+        f"PREPARE (Fase 1a) — O líder pede permissão\n\n"
         f"Node {req.leader} envia MPxPrepare ao grupo:\n"
         f"\"Aceitem-me como coordenador para SN={req.sn}\n"
         f"com ballot={req.ballot}\"\n\n"
         f"Precisa que a MAIORIA concorde ({req.quorum} de\n"
         f"{len(group.members)} membros) — isso é o 'quorum'.\n\n"
-        f"⚡ No código real, TODA instância (cada SN) tem o seu\n"
+        f"No código real, TODA instância (cada SN) tem o seu\n"
         f"PREPARE: o líder o envia ao criar a instância\n"
         f"(SetMembers), e só depois pode cortar o batch.\n\n"
         f"─── Detalhes (MPxPrepare) ───\n"
@@ -484,7 +406,7 @@ def phase_prepare(st: SimState):
 def phase_promise(st: SimState):
     """PROMISE — Fase 1b."""
     req = st.current_request
-    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[1]
+    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[0]
     req.promises_received = len([n for n in group.members if n not in st.down_nodes])
 
     st.phase = Phase.PROMISE
@@ -494,7 +416,7 @@ def phase_promise(st: SimState):
                  "phase_promise")
 
     st.info_text = (
-        f"🤝 PROMISE (Fase 1b) — O grupo concorda\n\n"
+        f"PROMISE (Fase 1b) — O grupo concorda\n\n"
         f"Os membros responderam com MPxPromise:\n"
         f"\"Prometemos não aceitar ballot < {req.ballot}.\"\n\n"
         f"Respostas: {req.promises_received} de {req.quorum} necessárias ✓\n\n"
@@ -517,7 +439,7 @@ def phase_promise(st: SimState):
 def phase_accept(st: SimState):
     """ACCEPT — Fase 2a (proposta do batch)."""
     req = st.current_request
-    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[1]
+    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[0]
 
     st.phase = Phase.ACCEPT
     st.log_event(Phase.ACCEPT, "ACCEPT (Fase 2a)",
@@ -526,7 +448,7 @@ def phase_accept(st: SimState):
                  "phase_accept")
 
     st.info_text = (
-        f"📦 ACCEPT (Fase 2a) — O líder propõe o batch\n\n"
+        f"ACCEPT (Fase 2a) — O líder propõe o batch\n\n"
         f"Node {req.leader} envia MPxAccept com o batch:\n"
         f"\"Registrem o pacote '{req.batch_digest[:6]}...'\n"
         f"na posição SN={req.sn} com ballot={req.ballot}.\"\n\n"
@@ -550,7 +472,7 @@ def phase_accept(st: SimState):
 def phase_accepted(st: SimState):
     """ACCEPTED — Fase 2b."""
     req = st.current_request
-    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[1]
+    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[0]
     req.accepted_received = len([n for n in group.members if n not in st.down_nodes])
 
     st.phase = Phase.ACCEPTED
@@ -560,7 +482,7 @@ def phase_accepted(st: SimState):
                  "phase_accepted")
 
     st.info_text = (
-        f"✅ ACCEPTED (Fase 2b) — Quorum aceita!\n\n"
+        f"ACCEPTED (Fase 2b) — Quorum aceita!\n\n"
         f"Membros responderam com MPxAccepted:\n"
         f"{req.accepted_received} de {req.quorum} necessários ✓\n\n"
         f"Cada membro gravou: acceptedBallot={req.ballot},\n"
@@ -585,7 +507,7 @@ def phase_accepted(st: SimState):
 def phase_commit(st: SimState):
     """COMMIT — consenso atingido."""
     req = st.current_request
-    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[1]
+    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[0]
 
     st.visual_events.append({"type": "commit", "sn": req.sn, "leader": req.leader, "ttl": 22})
 
@@ -596,7 +518,7 @@ def phase_commit(st: SimState):
                  "phase_commit")
 
     st.info_text = (
-        f"🎉 COMMIT — Decisão final!\n\n"
+        f"COMMIT — Decisão final!\n\n"
         f"Líder emite MPxCommit com digest do batch.\n"
         f"Cada membro chama onCommit → deliverCommit:\n"
         f"• Seguidores tiram o batch do bucket (RemoveCommittedFromBuckets);\n"
@@ -637,27 +559,6 @@ def _apply_committed_payload(st: SimState, group_id: int, payload: str):
         existed = parts[1] in kv
         kv.pop(parts[1], None)  # idempotente -- apagar chave ausente não é erro
         return existed
-    elif verb == "APITRANSFER":
-        fields = payload.split()
-        if len(fields) == 6:
-            _, fg, fkey, tg, tkey, amt = fields
-            fg, tg = int(fg), int(tg)
-            try:
-                amount = int(amt)
-            except ValueError:
-                return None
-            if group_id == fg:
-                try:
-                    bal = int(kv.get(fkey, "0"))
-                except ValueError:
-                    bal = 0  # mesma pegadinha documentada do Go: valor não-numérico vira 0
-                kv[fkey] = str(bal - amount)
-            if group_id == tg:
-                try:
-                    bal = int(kv.get(tkey, "0"))
-                except ValueError:
-                    bal = 0
-                kv[tkey] = str(bal + amount)
     elif verb == "APIGET" and len(parts) == 2:
         return kv.get(parts[1])   # valor lido na entrega (None = não existe)
     return None
@@ -679,11 +580,10 @@ def phase_commit_notify(st: SimState):
         "leader": leader,
         "checkpoint_idx": st.checkpoints_done,
         "hash": req.batch_digest[:6],
-        "is_cross": req.is_cross_group,
         "group": req.group_id,
         "color": (members[0].get("color") if members else req.color) or req.color,
         "n": len(members),
-        "items": [{"label": m["label"], "cross": bool(m.get("cross")),
+        "items": [{"label": m["label"],
                    "color": m.get("color", ""), "payload": m.get("payload") or ""} for m in members],
     })
     if len(st.commit_history) > 400:
@@ -692,16 +592,15 @@ def phase_commit_notify(st: SimState):
     st.phase = Phase.COMMIT_NOTIFY
     st.log_event(Phase.COMMIT_NOTIFY, "Decidido -> log",
                  f"G{req.group_id} SN={req.sn}: {len(members)} pedido(s) "
-                 f"({', '.join(m['label'] for m in members) or 'NOP'}) entram no log dos membros.\n"
+                 f"({', '.join(m['label'] for m in members) or '⊥ NOP'}) entram no log dos membros.\n"
                  f"A resposta sai quando o lider entregar o SN na ordem.",
                  "green")
     st.info_text = (
-        "📬 Decidido — entra no log\n\n"
+        "Decidido — entra no log\n\n"
         f"Cada membro guarda o lote de G{req.group_id} SN={req.sn} e entrega\n"
         "os SNs dos seus grupos em ordem crescente. So na entrega\n"
         "o pedido e aplicado e o lider do SN avisa o proxy\n"
-        "(COMMIT_NOTIFY_BATCH), que responde ao cliente.\n"
-        "Na cross-op, vale a primeira entrega."
+        "(COMMIT_NOTIFY_BATCH), que responde ao cliente."
     )
     st.messages = []
 
@@ -734,7 +633,7 @@ def phase_checkpoint(st: SimState):
                  "purple")
 
     st.info_text = (
-        f"🏁 CHECKPOINT (por grupo) — G{gid} salvando progresso\n\n"
+        f"CHECKPOINT (por grupo) — G{gid} salvando progresso\n\n"
         f"Só os membros do G{gid} confirmam entre si (implicitamente,\n"
         f"pelo próprio commit) que estão sincronizados até a\n"
         f"decisão nº {req.sn} DESTE grupo.\n\n"
@@ -756,7 +655,7 @@ def phase_checkpoint(st: SimState):
 def phase_retransmit(st: SimState):
     """Retransmissão — líder não recebeu quorum, reenvia ACCEPT."""
     req = st.current_request
-    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[1]
+    group = st.groups[req.group_id] if req.group_id < len(st.groups) else st.groups[0]
 
     st.phase = Phase.RETRANSMIT
     st.log_event(Phase.RETRANSMIT, "TIMEOUT -> Retransmissao",
@@ -765,7 +664,7 @@ def phase_retransmit(st: SimState):
                  "red")
 
     st.info_text = (
-        f"⏱️ TIMEOUT! Retransmitindo...\n\n"
+        f"TIMEOUT! Retransmitindo...\n\n"
         f"O líder (Node {req.leader}) esperou uma resposta\n"
         f"mas nem todos responderam a tempo.\n\n"
         f"Isso pode acontecer por:\n"
@@ -798,7 +697,7 @@ def phase_done(st: SimState):
                  f"G{req.group_id} SN={req.sn} | {req.batch_requests} pedido(s) | Committed: {st.committed}",
                  "green")
     st.info_text = (
-        f"✨ Instância G{req.group_id} SN={req.sn} concluída\n\n"
+        f"Instância G{req.group_id} SN={req.sn} concluída\n\n"
         f"O grupo abre a próxima posição do log (SN "
         f"{st.epoch_mgr.next_sn_for(req.group_id)}) e refaz\n"
         f"PREPARE → PROMISE antes de cortar o próximo batch.\n\n"

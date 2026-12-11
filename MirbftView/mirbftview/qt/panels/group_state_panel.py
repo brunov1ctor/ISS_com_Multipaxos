@@ -1,6 +1,6 @@
 """GroupStatePanel — GroupState.data: a tabela chave->valor de um grupo (ver
 orderer/statemachine.go), com um dropdown pra escolher qual grupo ver: o dado que a API de
-cliente (put/get/transfer) grava.
+cliente (put/get/delete) grava.
 """
 
 from PySide6.QtWidgets import QWidget, QSizePolicy, QComboBox
@@ -24,7 +24,7 @@ class GroupStatePanel(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMinimumHeight(100)
-        self._group_id = 1
+        self._group_id = 0
         self._group_ids: list[int] = []
 
         self._combo = QComboBox(self)
@@ -45,7 +45,7 @@ class GroupStatePanel(QWidget):
         self._sync_groups()
 
     def _data_group_ids(self) -> list[int]:
-        return [g.id for g in self.sim.groups if g.id != 0]
+        return [g.id for g in self.sim.groups]
 
     def _sync_groups(self):
         ids = self._data_group_ids()
@@ -57,7 +57,7 @@ class GroupStatePanel(QWidget):
         for gid in ids:
             self._combo.addItem(f"Grupo {gid}", gid)
         if self._group_id not in ids:
-            self._group_id = ids[0] if ids else 1
+            self._group_id = ids[0] if ids else 0
         self._combo.setCurrentIndex(ids.index(self._group_id) if self._group_id in ids else -1)
         self._combo.blockSignals(False)
         self._layout_combo()
@@ -98,7 +98,7 @@ class GroupStatePanel(QWidget):
         p.setPen(QColor(C["text3"]))
         p.setFont(QFont("Segoe UI", 6))
         p.drawText(QRectF(10, 28, w - 20, 11), Qt.AlignLeft,
-                   "map[string][]byte, um por grupo -- gravado/lido por put/get/transfer (APIPUT/APITRANSFER), nunca pelo benchmark GET/TX")
+                   "map[string][]byte, um por grupo -- gravado/lido por put/get/delete (APIPUT...), nunca pelo benchmark GET")
 
         data = self.sim.group_kv.get(self._group_id, {})
         top = 46
@@ -106,9 +106,9 @@ class GroupStatePanel(QWidget):
             p.setPen(QColor(C["text3"]))
             p.setFont(QFont("Segoe UI", 8))
             p.drawText(QRectF(10, top, w - 20, h - top - 8), Qt.AlignLeft | Qt.AlignTop,
-                       f"(vazio)\n\nSN comitada != dado gravado -- GET/TX do gerador automático\n"
-                       f"nunca escrevem aqui (mesma regra do Go: só payload APIPUT/APITRANSFER).\n"
-                       f"Duplo-clique na bolinha de um cliente e digite put/transfer\n"
+                       f"(vazio)\n\nSN comitada != dado gravado -- os GET do gerador automático\n"
+                       f"nunca escrevem aqui (mesma regra do Go: só payload APIPUT/APIDELETE).\n"
+                       f"Duplo-clique na bolinha de um cliente e digite put\n"
                        f"pra gravar algo de verdade no G{self._group_id}.")
             p.end()
             return

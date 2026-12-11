@@ -27,17 +27,16 @@ class SimState:
         self.nodes = [Node(i, f"Node {i}", []) for i in range(num_peers)]
         self.clients = [Client(i, f"Cliente {i}") for i in range(4)]
         self.groups = [
-            Group(0, "(sem uso)", []),   # mantém st.groups[gid] indexado pelo id
-            Group(1, "Dados G1", [0, 1, 2]),
-            Group(2, "Dados G2", [2, 3, 4]),
-            Group(3, "Dados G3", [0, 4, 1]),
-            Group(4, "Dados G4", [1, 3, 4]),
+            Group(0, "Dados G0", [0, 1, 2]),   # st.groups[gid] indexado pelo id
+            Group(1, "Dados G1", [2, 3, 4]),
+            Group(2, "Dados G2", [0, 4, 1]),
+            Group(3, "Dados G3", [1, 3, 4]),
         ]
         # Grupos de cada nó DERIVADOS de groups.yml (antes a lista era escrita à mão e
         # divergia: ex. o Node 1 aparecia sem o G3, embora G3 = [0, 4, 1]).
         for g in self.groups:
             for nid in g.members:
-                if g.id != 0 and g.id not in self.nodes[nid].groups:
+                if g.id not in self.nodes[nid].groups:
                     self.nodes[nid].groups.append(g.id)
         # bucketsPerLeader=16, numBuckets real = bucketsPerLeader * numPeers = 80;
         # aqui usamos 16 (minBuckets) só para caber na tela.
@@ -49,14 +48,10 @@ class SimState:
         # o MultiPaxosMulticastOrderer não redistribui buckets nem troca líder
         # em checkpoints, só permite truncar o log.
         self.checkpoint_interval = 16 * num_peers
-        self.cross_op_pct = 0.3  # workload param (não no generate-config)
-        # crossOpGroupWeightsList do generate-local-config.sh ("2:100" = todo cross-op
-        # toca exatamente 2 grupos; ex.: "2:70,3:25,4:5" mistura 2, 3 e 4 grupos).
-        self.cross_op_group_weights = "2:100"
         # leaderPolicies do generate-local-config.sh: sob "Single", SetMembers fixa o
         # líder em members[0] para todo SN do grupo; sob "Simple", members[sn % n].
         self.leader_policy = "Single"
-        self.max_in_flight = 2   # MaxInFlightSNs: SNs em andamento por grupo
+        self.max_in_flight = 1   # SNs em andamento por grupo (o Go usa MaxInFlightSNs=2; aqui 1 por didática)
         self.view_change_timeout = 3750  # 60000ms / 16ms per tick ≈ 3750
 
     def _init_counters(self):
@@ -67,6 +62,9 @@ class SimState:
         self.node_held: dict = {}      # (nó, grupo) -> COMMITs atrasados pelo cenário
         self.node_dec: dict = {}       # nó -> estado da entrega por SN (ordem global)
         self.order_demo: int = 0       # próximo comando do cenário "COMMIT atrasado"
+        self.single_demo: int = 0      # cenário "Uma mensagem por vez": 0..4 (ver node_log)
+        self.single_iso = None         # (grupo, SN) que anda sozinho, ou (grupo, None): todos menos ele
+        self.single_cmd = None         # (grupo, chave, cliente)
         self.scen_done: set = set()    # cenários que já dispararam nesta execução
         self.fail_anim: dict = {}      # nó -> tick em que caiu (animação tremer/sumir)
         for n in getattr(self, "nodes", []):
@@ -85,7 +83,7 @@ class SimState:
         # GroupState.data da API de cliente (ver orderer/statemachine.go) -- UM mapa chave->valor
         # POR GRUPO, aplicado só depois do commit (phase_commit_notify), nunca antes. Separado de
         # group_commit_count/checkpoints: aquilo é o LOG (quantos SNs já comitaram), isto é a
-        # MÁQUINA DE ESTADOS (o que os APIPUT/APITRANSFER já commitados gravaram).
+        # MÁQUINA DE ESTADOS (o que os APIPUT já entregues gravaram).
         self.group_kv: dict[int, dict[str, str]] = {}
 
     def _init_control(self):
@@ -112,10 +110,8 @@ class SimState:
         #   bucket_leaving      -> pedidos que acabaram de sair do bucket de um nó (commit)
         self.bucket_meta: dict[str, dict] = {}
         self.bucket_leaving: list[dict] = []
-        # (nó, bucket) -> tick em que chegou a última cross-op àquele bucket (pulso na UI)
-        self.cross_pulse: dict = {}
         # Commit history for visual chain
-        self.commit_history: list[dict] = []  # [{sn, leader, epoch, hash, is_cross}]
+        self.commit_history: list[dict] = []  # [{sn, leader, epoch, hash}]
         # Scenarios toggles
         self.scenarios: dict[str, bool] = {}
         # Pipeline: itens ativos = INSTÂNCIAS de Paxos (uma por grupo, sempre presentes depois
@@ -145,8 +141,7 @@ class SimState:
         # Steady-state: após primeiro PREPARE/PROMISE, pula direto para ACCEPT
         self.prepared: bool = False
         # Contador sequencial POR CLIENTE (seqNr), fiel ao cliente real
-        # (createPayload usa isso para a chave K{seqNr:08d} e para decidir
-        # TX/GET por seqNr%100<CrossOpRatio) — cada cliente tem o seu.
+        # (createPayload usa isso para a chave K{seqNr:08d}) — cada cliente tem o seu.
         self.client_seq: dict[int, int] = {}
         # Batch visual: quantas requests acumular antes de cortar
         self.batch_visual_size: int = 3
@@ -165,19 +160,21 @@ class SimState:
         self.visual_events: list[dict] = []
         # Overload (ver tick.py:handle_overload_command) -- fiel ao sistema real: o deploy só
         # sobe o sistema, NINGUÉM gera tráfego sozinho até "overload" ser digitado. Enquanto
-        # overload_active for False, _spawn_requests não gera nada (nem GET nem TX
+        # overload_active for False, _spawn_requests não gera nada (nem GET
         # automáticos) -- dar play só avança o protocolo das instâncias já abertas, não cria
         # pedido novo nenhum.
         self.overload_active: bool = False
         self.overload_group_override: int | None = None  # grupo pinado, ou None = "all"/hash
         self.overload_label: str = ""       # o que foi digitado (ex. "all", "1", "multipaxos")
+        self.overload_api: int = 0          # --chaves: tamanho do conjunto de chaves (0 = GET)
+        self.overload_write: int = 0        # --write: % de PUT na fase medida
+        self.overload_delete: int = 0       # --delete: % de DELETE na fase medida
         self.overload_end_tick: int = 0     # tick em que desliga sozinho (duração expirou)
 
     def rebuild_managers(self):
         """(Re)cria os managers do protocolo com base na topologia atual."""
         all_node_ids = [n.id for n in self.nodes]
-        # Só os grupos de dados (id != 0) têm log próprio.
-        data_groups = {g.id: g.members for g in self.groups if g.id != 0}
+        data_groups = {g.id: g.members for g in self.groups}
         self.epoch_mgr = EpochManager(
             groups=data_groups,
             num_buckets=self.num_buckets,

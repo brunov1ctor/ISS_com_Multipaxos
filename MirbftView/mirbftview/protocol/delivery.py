@@ -17,7 +17,7 @@ class ProxyState:
     def pick_proxy(client_sn: int, node_ids: list[int]) -> int:
         """Proxy da requisição: rodízio pelo ClientSn entre TODOS os nós
         (guessTargetOrderers em cmd/orderingclient/client.go, com
-        CrossOpProxyNodeID=-1). O proxy pode ser um nó de fora do grupo."""
+        ProxyNodeID=-1). O proxy pode ser um nó de fora do grupo."""
         return node_ids[client_sn % len(node_ids)]
 
     def register_request(self, client_id: int, client_sn: int, proxy_node: int):

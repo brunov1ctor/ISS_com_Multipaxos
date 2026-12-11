@@ -142,11 +142,7 @@ func (o *MultiPaxosOrderer) Init(mgr manager.Manager) {
 			for _, nid := range membership.AllNodeIDs() { messenger.EnqueueMsg(pm, nid) }
 			return
 		}
-		groupID := extractGroupID(mpx)
-		if groupID == 0 {
-			for _, nid := range membership.AllNodeIDs() { messenger.EnqueueMsg(pm, nid) }
-			return
-		}
+		groupID := extractGroupID(mpx) // broadcast: grupo 0 com todos os nós
 		if o.am != nil {
 			if members := o.am.GetGroupMembers(groupID); len(members) > 0 {
 				for _, nid := range members { messenger.EnqueueMsg(pm, nid) }
@@ -216,7 +212,7 @@ func (o *MultiPaxosOrderer) HandleMessage(pm *pb.ProtocolMessage) {
 	mpx := pm.GetMultipaxos()
 	if mpx != nil {
 		groupID := extractGroupID(mpx)
-		if groupID != 0 && o.am != nil {
+		if o.am != nil {
 			members := o.am.GetGroupMembers(groupID)
 			if members != nil {
 				found := false
@@ -316,12 +312,21 @@ func (o *MultiPaxosOrderer) runSegment(seg manager.Segment) {
 		}
 		window := config.Config.MaxInFlightSNs
 		if window < 1 { window = 1 }
+		// Multicast: o líder não abre SN muito à frente do grupo mais lento deste nó.
+		var snd *SNDeliverer
+		if !isBroadcast {
+			if mo := GetGlobalMulticastOrderer(); mo != nil { snd = mo.snd }
+		}
+		limit := 2 * int32(window) * numGroups
 
 		// Instâncias da janela já preparadas (evita pegar o mutex delas a cada volta).
 		insts := map[int32]*mpxInstance{}
 		ticked := false
 		for {
 			woke := o.commits.wait() // antes de olhar o log, para não perder um commit
+			var adv <-chan struct{}
+			if snd != nil { adv = snd.Advanced() }
+			braked := false
 			// Aplica em ordem os SNs já comitados e já segue para o próximo, sem esperar o tique.
 			for !done() {
 				entry := mirlog.GetEntry(currentSN)
@@ -336,6 +341,11 @@ func (o *MultiPaxosOrderer) runSegment(seg manager.Segment) {
 			for k := 0; k < window; k++ {
 				sn, ok := ahead(k)
 				if !ok { break }
+				// Antes de criar: criar a instância já dispara a proposta (SetMembers).
+				if snd != nil && snd.Ahead(sn, limit) {
+					braked = true
+					break
+				}
 				inst := insts[sn]
 				if inst == nil {
 					inst = o.getOrCreateInstance(sn, gid, seg, members)
@@ -345,9 +355,11 @@ func (o *MultiPaxosOrderer) runSegment(seg manager.Segment) {
 				inst.proposeAsync()
 			}
 			ticked = false
+			if !braked { adv = nil }
 			select {
 			case <-stopCh: return
 			case <-woke:
+			case <-adv:
 			case <-t.C: ticked = true
 			}
 		}

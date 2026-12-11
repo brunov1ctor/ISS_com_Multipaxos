@@ -121,11 +121,10 @@ BatchVerifier: BATCHVERIFIER # Determines how the requests in a batch are verifi
                              #                  external:
                              #                  A separate set of verifier threads (RequestHandlerThreads of them)
                              #                  verifies the requests. Communication is through buffered channels.
-CrossOpBatchMaxBytes: 32768 # Maximum size (bytes) of a cross-op batch proposed by CutBatchWithMode. Default 32KB.
 MaxInFlightSNs: 2           # MultiPaxos: SNs em andamento ao mesmo tempo por grupo (1 = um por vez).
 
 # Workload configuration
-CrossOpRatio: CROSSOPRATIO # Percentage (0-100) of client requests that are cross-group (TX) instead of single-group (GET).
-CrossOpGroupWeights: "2:100" # Weights "groups:weight,groups:weight,..." for how many distinct groups a cross-op touches. Default: always 2 groups.
-CrossOpProxyNodeID: -1 # Node ID to use as proxy for cross-group operations. Set to -1 for no fixed proxy.
+ProxyNodeID: -1 # Node that receives every benchmark request. -1 = no fixed proxy.
+HotGroupPct: 0   # Benchmark client: % of requests sent to the first group (rest to the others). 0 = uniform keys.
+SkewNumGroups: 0 # Number of groups in groups.yml, used with HotGroupPct.
 

@@ -71,8 +71,6 @@ class Simulation:
     @property
     def bucket_born(self): return self._st.bucket_born
     @property
-    def cross_pulse(self): return self._st.cross_pulse
-    @property
     def instances(self): return self._st.instances
     @property
     def sn_history(self): return self._st.sn_history
@@ -97,6 +95,7 @@ class Simulation:
         """Pares que este nó aplicou em ordem diferente de outro nó (ver engine/node_log.py)."""
         from mirbftview.engine.node_log import inversions
         return inversions(self._st, node_id)
+
     @property
     def round_count(self): return self._st.round_count
 
@@ -192,6 +191,12 @@ class Simulation:
     def reset(self):
         self._st.reset()
 
+    @property
+    def scenario_ended(self) -> bool:
+        """Cenário didático que chegou ao fim (a simulação fica parada)."""
+        from mirbftview.engine import node_log
+        return node_log.encerrado(self._st)
+
     def tick(self):
         _tick(self._st)
 
@@ -202,7 +207,7 @@ class Simulation:
         return _inject(self._st, client_id, raw_text)
 
     def handle_overload_command(self, raw_text: str):
-        """"overload <protocolo|grupo> <duração>" -- liga a geração automática de GET/TX por um
+        """"overload <all|grupo> <duração>" -- liga a geração automática de GET por um
         tempo (ver tick.py:handle_overload_command). Devolve (linhas, erro); (None, None) se
         raw_text não é um comando overload."""
         from mirbftview.engine.tick import handle_overload_command as _overload
@@ -213,7 +218,7 @@ class Simulation:
         return self._st.overload_active
 
     def simulate_api_response(self, group_id: int, payload: str, result=None):
-        """O que "orderingclient put/get/delete/transfer" realmente imprimiria pra essa
+        """O que "orderingclient put/get/delete" realmente imprimiria pra essa
         resposta -- usado pro popup de inspeção da mensagem COMMIT_NOTIFY (ver NetworkCanvas).
         `result`: ver tick.py:simulate_api_response (só importa pro APIDELETE). None se o
         payload não é um comando da API (tráfego normal do benchmark)."""
@@ -255,35 +260,33 @@ class Simulation:
             self._st.batch_timeout_ticks = kwargs['batch_timeout_ticks']
         if 'checkpoint_interval' in kwargs:
             self._st.checkpoint_interval = kwargs['checkpoint_interval']
-        if 'cross_op_pct' in kwargs:
-            self._st.cross_op_pct = kwargs['cross_op_pct']
         if 'leader_policy' in kwargs:
             self._st.leader_policy = kwargs['leader_policy']
-        if 'cross_op_group_weights' in kwargs:
-            self._st.cross_op_group_weights = kwargs['cross_op_group_weights']
         if 'view_change_timeout' in kwargs:
             self._st.view_change_timeout = kwargs['view_change_timeout']
         self._st.node_buckets = {}
         self._st.bucket_born.clear()
         self._st.rebuild_managers()
 
-    # Atributo legado para config_panel
-    @property
-    def _cross_op_pct(self): return self._st.cross_op_pct
-    @_cross_op_pct.setter
-    def _cross_op_pct(self, v): self._st.cross_op_pct = v
-
     # ── Cenários (toggles) ─────────────────────────────────────────
     def get_scenario(self, key: str) -> bool:
         return self._st.scenarios.get(key, False)
 
     def set_scenario(self, key: str, enabled: bool, label: str = ""):
+        if enabled:  # um cenário por vez: desliga os outros
+            for k, on in list(self._st.scenarios.items()):
+                if on and k != key:
+                    self._st.scenarios[k] = False
+                    self._st.log_event(Phase.SCENARIO, "Cenario", f"[DESLIGADO] {k}", "accent")
         self._st.scenarios[key] = enabled
         if enabled:  # (re)arma: dispara de novo no 2º lote a partir de agora
             self._st.scen_done.discard(key)
             self._st.scen_seen.pop(key, None)
             if key == "commit_atrasado":
                 self._st.order_demo = 0
+            if key == "single_request":
+                self._st.single_demo = 0
+                self._st.single_iso = None
         status = "LIGADO" if enabled else "DESLIGADO"
         name = label or key
         self._st.log_event(Phase.SCENARIO, "Cenario", f"[{status}] {name}", "accent")

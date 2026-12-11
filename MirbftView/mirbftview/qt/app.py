@@ -131,7 +131,7 @@ class MirBFTViewWindow(QMainWindow):
         right_top.setSizes([340, 260])
         right_splitter.addWidget(right_top)
 
-        # GroupStatePanel: o dado que put/get/transfer grava (GroupState.data) em cada grupo.
+        # GroupStatePanel: o dado que put/delete grava (GroupState.data) em cada grupo.
         self._group_state = GroupStatePanel(self.sim)
         self._group_state.setMinimumHeight(60)
         right_splitter.addWidget(self._group_state)

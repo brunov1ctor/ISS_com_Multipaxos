@@ -64,7 +64,7 @@ def _group_offsets(sim):
     """Folga extra de cada grupo de dados: cada grupo ganha um contorno um pouco mais
     afastado dos nós que o anterior. Dois grupos que compartilham um lado (dois nós em
     comum) ficam com bordas paralelas, e não com o pontilhado de um em cima do outro."""
-    data = [g for g in sim.groups if g.id != 0 and g.members]
+    data = [g for g in sim.groups if g.members]
     step = min(4.0, _GROUP_MAX_SPREAD / max(len(data) - 1, 1))
     return {g.id: _GROUP_BASE_EXTRA + rank * step for rank, g in enumerate(data)}
 
@@ -113,7 +113,7 @@ def draw_groups(p, sim, node_pos, hidden=None, eye_rects=None):
 
     label_slots: dict = {}
     for group in sim.groups:
-        if group.id == 0 or not group.members:
+        if not group.members:
             continue
         points = [node_pos[nid] for nid in group.members if nid in node_pos and nid not in _down(sim)]
         if not points:
@@ -160,8 +160,6 @@ def draw_groups(p, sim, node_pos, hidden=None, eye_rects=None):
 
 def draw_connections(p, sim, node_pos):
     for group in sim.groups:
-        if group.id == 0:
-            continue
         color = QColor(GROUP_COLORS[group.id % len(GROUP_COLORS)])
         color.setAlpha(20)
         p.setPen(QPen(color, 0.8))
@@ -183,7 +181,7 @@ def draw_nodes(p, sim, node_pos, msg_color):
         if req.kind == "instance":
             focus_groups.add(req.group_id)
         else:
-            focus_groups.update(req.touched_groups or [req.group_id])
+            focus_groups.add(req.group_id)
     busy = (Phase.ACCEPT, Phase.ACCEPTED, Phase.COMMIT, Phase.COMMIT_NOTIFY)
     focus = [i for i in instances
              if i.group_id in focus_groups or (i.members and i.phase in busy)]
@@ -192,7 +190,7 @@ def draw_nodes(p, sim, node_pos, msg_color):
 
     # Rótulos de papel por nó, na cor do item:
     #   líder -> "★ LÍDER G3 · SN 8 · 2 ped." (grupo, posição do log e tamanho do batch)
-    #   proxy -> "📬 PROXY · Cliente 1 #0" (de qual cliente/pedido ele é o carteiro)
+    #   proxy -> "PROXY · Cliente 1 #0" (de qual cliente/pedido ele é o carteiro)
     labels: dict[int, list] = {}
 
     def _color(c, fallback):
@@ -203,6 +201,8 @@ def draw_nodes(p, sim, node_pos, msg_color):
         text = f"\u2605 L\u00cdDER G{inst.group_id} \u00b7 SN {inst.sn}"
         if inst.members:
             text += f" \u00b7 {len(inst.members)} ped."
+        elif inst.phase in busy:
+            text += " \u00b7 \u22a5"  # lote cortado vazio (NOP)
         labels.setdefault(inst.leader, []).append((text, _color(inst.color, C["phase_prepare"])))
     for (cid, csn), info in pending.items():
         labels.setdefault(info["proxy"], []).append(
@@ -236,6 +236,24 @@ def draw_nodes(p, sim, node_pos, msg_color):
         is_proxy = node.id in proxy_nodes and sim.phase not in (Phase.IDLE, Phase.DONE)
         _draw_single_node(p, sim, node, pos, is_leader, is_in_group, msg_color, is_proxy,
                           labels.get(node.id, []))
+
+
+def _draw_delivery_badge(p, sim, node, pos, r):
+    """Entrega travada: o que o nó espera e quantos itens estão na fila."""
+    pending = len(sim.node_pending(node.id))
+    wait = sim.node_waiting(node.id)
+    if not (wait and pending):
+        return
+    text = f"⏸ {wait.replace('espera ', '')} · {pending} na fila"
+    fg, bg = QColor("#FFB300"), QColor(60, 40, 0, 200)
+    p.setFont(QFont("Segoe UI", 7, QFont.Bold))
+    w = p.fontMetrics().horizontalAdvance(text) + 12
+    rect = QRectF(pos.x() - w / 2, pos.y() + r + 4, w, 15)
+    p.setPen(QPen(fg, 1))
+    p.setBrush(QBrush(bg))
+    p.drawRoundedRect(rect, 7, 7)
+    p.setPen(fg)
+    p.drawText(rect, Qt.AlignCenter, text)
 
 
 def _draw_single_node(p, sim, node, pos, is_leader, is_in_group, msg_color, is_proxy=False, labels=()):
@@ -296,6 +314,8 @@ def _draw_single_node(p, sim, node, pos, is_leader, is_in_group, msg_color, is_p
     p.setPen(QColor(C["text3"]))
     p.setFont(QFont("Segoe UI", 7))
     p.drawText(QRectF(pos.x() - r, pos.y() + 10, r * 2, 12), Qt.AlignCenter, groups_str)
+
+    _draw_delivery_badge(p, sim, node, pos, r)
 
     # Rótulos de papel empilhados acima do nó (líderes primeiro, depois proxies), cada um
     # na cor do pedido a que se refere.

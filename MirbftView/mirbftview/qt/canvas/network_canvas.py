@@ -37,10 +37,12 @@ _CMD_SUGGESTIONS = [
     ("get", "get <grupo> <chave>", "lê -- grupo explícito"),
     ("delete", "delete <chave>", "apaga -- grupo por hash automático"),
     ("delete", "delete <grupo> <chave>", "apaga -- grupo explícito"),
-    ("transfer", "transfer <deGrupo> <deChave> <paraGrupo> <paraChave> <valor>",
-     "move valor entre dois grupos"),
-    ("overload", "overload <protocolo|grupo> <duração>",
+    ("multicast", "multicast <grupo> <mensagem>",
+     "ordena a mensagem num grupo"),
+    ("overload", "overload <all|grupo> <duração>",
      "liga o gerador de carga contínuo por um tempo"),
+    ("overload", "overload <grupo> <duração> --chaves <n> [--write <pct>] [--delete <pct>]",
+     "carga de PUT/GET/DELETE num conjunto de n chaves"),
 ]
 
 
@@ -136,7 +138,7 @@ class NetworkCanvas(QWidget):
     def _make_cmd_input(self) -> QLineEdit:
         """Campo de texto para digitar um comando na bolinha de um cliente (clique único, ver
         _open_client_command_input) e simular a execução dele no sistema -- mesma sintaxe de 'orderingclient api ...
-        put/get/transfer/ls/help' (ver apimode.go), traduzida pro payload real em
+        put/get/delete/ls/help' (ver apimode.go), traduzida pro payload real em
         engine/tick.py:inject_client_command (ou, pra ls/help, pra saída estática simulada em
         engine/tick.py:local_command_output -- ver _submit_client_command)."""
         w = QLineEdit(self)
@@ -354,7 +356,7 @@ class NetworkCanvas(QWidget):
             return
 
         # "overload" também não é um pedido de cliente (não existe RequestInfo nem resposta) --
-        # é controle de simulação: liga a geração automática de GET/TX por um tempo (fiel ao
+        # é controle de simulação: liga a geração automática de GET por um tempo (fiel ao
         # sistema real, onde nada sai sozinho até "overload" ligar isso -- ver tick.py).
         overload_lines, overload_err = self.sim.handle_overload_command(text)
         if overload_err is not None:
@@ -684,7 +686,7 @@ class NetworkCanvas(QWidget):
         for (cid, csn), info in self.sim.pending_info.items():
             if info["proxy"] == node_id:
                 roles.append(f"\U0001f4ec PROXY de {info['name']} #{csn}")
-        member_of = [g.id for g in self.sim.groups if g.id != 0 and node_id in g.members]
+        member_of = [g.id for g in self.sim.groups if node_id in g.members]
         if member_of and not roles:
             roles.append("\U0001f465 PARTICIPANTE dos grupos " + ", ".join(f"G{g}" for g in member_of))
         lines = [
@@ -714,7 +716,7 @@ class NetworkCanvas(QWidget):
         if first:
             out.append(f"  (+{first} anteriores)")
         for i, e in enumerate(log[first:], first + 1):
-            out.append(f"  {i}. G{e['group']} SN{e['sn']}: {nome(e)}" + (" ★" if e["cross"] else ""))
+            out.append(f"  {i}. G{e['group']} SN{e['sn']}: {nome(e)}")
         for g, h in held:
             for sn, lote in h["queue"]:
                 out.append(f"  ... G{g} SN{sn}: " + ", ".join(nome(e) for e in lote)
@@ -756,7 +758,6 @@ class NetworkCanvas(QWidget):
 
     _MSG_TYPE_NAMES = {
         MsgType.CLIENT_REQUEST: "Pedido do cliente",
-        MsgType.SN_POS: "Posi\u00e7\u00e3o da cross-op (SN_POS)",
         MsgType.PREPARE: "PREPARE (Fase 1a)",
         MsgType.PROMISE: "PROMISE (Fase 1b)",
         MsgType.ACCEPT: "ACCEPT (Fase 2a)",
@@ -792,6 +793,17 @@ class NetworkCanvas(QWidget):
         snap = msg.req_snapshot
         if not snap:
             return []
+        if snap.get("batch") is not None:
+            # Mensagem de instância: o lote, com a posição (SN, índice) de cada pedido.
+            if msg.msg_type in (MsgType.PREPARE, MsgType.PROMISE):
+                return []
+            from mirbftview.qt.panels._helpers import command_summary
+            lines = [f"--- Batch: {len(snap['batch'])} pedido(s) ---"]
+            if not snap["batch"]:
+                lines.append("(vazio: NOP)")
+            for i, payload in enumerate(snap["batch"]):
+                lines.append(f"(SN, índice) = ({snap['sn']},{i}): {command_summary(payload) or payload}")
+            return lines
         touched = snap["touched_groups"]
         return [
             "--- ClientRequest (protobuf) ---",
@@ -807,7 +819,7 @@ class NetworkCanvas(QWidget):
         digest = msg.batch_digest[:12] if msg.batch_digest else '?'
         if msg.msg_type == MsgType.COMMIT_NOTIFY:
             lines = ["--- Resposta ---", f"SN: {msg.sn}", f"Digest: {digest}"]
-            # Se o payload é um comando da API (put/get/transfer), mostra o que
+            # Se o payload é um comando da API (put/get/delete), mostra o que
             # "orderingclient" REALMENTE imprimiria (found=.../OK...) em vez de só
             # "COMMITTED" -- ver engine/tick.py:simulate_api_response. api_snapshot (não
             # req_snapshot) porque é o payload do PEDIDO ESPECÍFICO que esta mensagem
@@ -858,56 +870,4 @@ class NetworkCanvas(QWidget):
         draw_clients(p, self.sim, self._client_pos)
         p.restore()
 
-        self._draw_phase_banner(p)
         p.end()
-
-    _PHASE_BANNER_TEXT = {
-        Phase.PREPARE: ("\u270b Setup: Prepare", "Lideres pedem permissao (so na 1a vez)"),
-        Phase.PROMISE: ("\u2705 Setup: Promise", "Membros concordam — prepared=true"),
-        Phase.CLIENT_SEND: ("\U0001f4e8 Pedido", "Clientes enviam requests ao sistema"),
-        Phase.BUCKET_ASSIGN: ("\U0001faa3 Fila", "Pedidos entram no bucket"),
-        Phase.ACCEPT: ("\U0001f5f3\ufe0f Steady State: Accept", "Lider propoe batch (ProposeIfDue)"),
-        Phase.ACCEPTED: ("\U0001f44d Steady State: Accepted", "Membros aprovam — quorum"),
-        Phase.COMMIT: ("\U0001f389 Commit", "Consenso atingido! deliverCommit"),
-        Phase.COMMIT_NOTIFY: ("\U0001f4ec Notify", "Proxy responde ao cliente"),
-    }
-
-    def _draw_phase_banner(self, p):
-        """Banner no topo central do canvas com a fase atual em linguagem simples."""
-        phase = self.sim.phase
-        if not phase or phase in (Phase.IDLE, Phase.DONE):
-            return
-
-        info = self._PHASE_BANNER_TEXT.get(phase)
-        if not info:
-            return
-
-        title, subtitle = info
-        w = self.width()
-        banner_w = min(360, w - 260)
-        banner_h = 36
-        bx = (w - banner_w) / 2
-        by = 8
-
-        # Background
-        bg = QPainterPath()
-        bg.addRoundedRect(QRectF(bx, by, banner_w, banner_h), 10, 10)
-        p.fillPath(bg, QColor(10, 18, 32, 220))
-        border_c = QColor(C["primary"])
-        border_c.setAlpha(80)
-        p.setPen(QPen(border_c, 1))
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(bg)
-
-        # Titulo
-        p.setPen(QColor(C["text"]))
-        p.setFont(QFont("Segoe UI", 10, QFont.Bold))
-        p.drawText(QRectF(bx, by, banner_w, banner_h * 0.55),
-                   Qt.AlignCenter | Qt.AlignBottom, title)
-
-        # Subtitulo
-        p.setPen(QColor(C["text2"]))
-        p.setFont(QFont("Segoe UI", 7))
-        p.drawText(QRectF(bx, by + banner_h * 0.5, banner_w, banner_h * 0.45),
-                   Qt.AlignCenter | Qt.AlignTop, subtitle)
-

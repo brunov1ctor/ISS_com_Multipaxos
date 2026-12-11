@@ -101,8 +101,16 @@ func (i *mpxInstance) initGroupBuckets() {
 	// Buckets do grupo: posição do grupo na lista, de nGrupos em nGrupos (como GetBucketNr).
 	idx, numGroups := i.parent.am.GroupIndex(i.bucketId)
 	if idx < 0 || numGroups == 0 { idx, numGroups = 0, 1 }
+	// Multicast com vários líderes: todo membro recebe o pedido, então cada líder só corta os
+	// buckets que são dele (k-ésimo bucket do grupo -> members[k % n]), como no ISS. Sem isso o
+	// mesmo pedido era proposto em SNs de líderes diferentes.
+	n := len(i.members)
+	split := !singleLeader() && GetGlobalMulticastOrderer() != nil && n > 1 && i.leader >= 0
 	i.groupBucketIDs = make([]int, 0)
-	for b := int(idx); b < numBuckets; b += int(numGroups) {
+	for k, b := 0, int(idx); b < numBuckets; k, b = k+1, b+int(numGroups) {
+		if split && i.members[k%n] != i.leader {
+			continue
+		}
 		i.groupBucketIDs = append(i.groupBucketIDs, b)
 	}
 	i.groupBucketGroup = request.NewBucketGroup(i.groupBucketIDs)
@@ -559,15 +567,8 @@ func (i *mpxInstance) SetMembers(members []int32) {
 	if n < 1 { n = 1 }
 	i.quorum = n/2 + 1 // maioria simples — ver comentário em setSegment()
 
-	// Initialize groupBucketGroup eagerly (don't wait for onPrepare)
-	if i.groupBucketGroup == nil && i.bucketId < uint32(len(request.Buckets)) {
-		fmt.Printf("[MPX] sn=%d INIT-BUCKETS-EAGER group=%d (SetMembers)\n", i.sn, i.bucketId)
-		i.mu.Unlock()
-		i.initGroupBuckets()
-		i.mu.Lock()
-	}
-
-	if i.leader == -1 {
+	newLeader := i.leader == -1
+	if newLeader {
 		// Líder deste SN é escolhido de forma determinística, sem troca de mensagens
 		// (todo nó calcula o mesmo valor sozinho). Sob leaderPolicy=Single, fixa em
 		// members[0] pra todo SN do grupo (um único líder de fato, como o nome da
@@ -580,6 +581,17 @@ func (i *mpxInstance) SetMembers(members []int32) {
 		}
 		fmt.Printf("[MPX] sn=%d SetMembers members=%v quorum=%d leader=%d\n", i.sn, members, i.quorum, i.leader)
 		i.currentBallot = int64(uint64(0)<<32 | uint64(i.leader))
+	}
+
+	// Buckets já com o líder definido (com Simple, cada líder só corta os seus).
+	if i.groupBucketGroup == nil && i.bucketId < uint32(len(request.Buckets)) {
+		fmt.Printf("[MPX] sn=%d INIT-BUCKETS-EAGER group=%d (SetMembers)\n", i.sn, i.bucketId)
+		i.mu.Unlock()
+		i.initGroupBuckets()
+		i.mu.Lock()
+	}
+
+	if newLeader {
 		if i.leader == membership.OwnID && !i.prepSent {
 			i.prepSent = true
 			if singleLeader() {

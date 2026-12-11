@@ -25,7 +25,7 @@ EXPERIMENT_IDLE_TIMEOUT = os.environ.get("ISS_EXPERIMENT_IDLE_TIMEOUT", "4h")
 
 # Tempo entre SIGINT e o SIGKILL forcado em stopPeers() -- tracing/bufferedtrace.go:Stop()
 # escreve o buffer de eventos inteiro de uma vez, uma linha de cada vez (zerolog, sem bulk
-# write), ao receber SIGINT. Pra sessoes longas de muitos pontos (overload --api repetido por
+# write), ao receber SIGINT. Pra sessoes longas de muitos pontos (overload --chaves repetido por
 # uma janela ociosa grande -- ver EXPERIMENT_IDLE_TIMEOUT), o buffer acumula milhoes de
 # eventos e a escrita pode levar bem mais que os 5s default -- confirmado rodando de
 # verdade: peer logou "events=1818358" mas o arquivo .trc final só tinha ~95 mil linhas,

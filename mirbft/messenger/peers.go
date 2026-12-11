@@ -140,7 +140,7 @@ func handleMessage(msg *pb.ProtocolMessage, srv pb.Messenger_ListenServer) (fini
 			}
 		}
 	case *pb.ProtocolMessage_GroupForward:
-		// Encaminhamentos entre nós (cópias, COMMIT_NOTIFY, SN_POS): vão ao orderer.
+		// Encaminhamentos entre nós (pedidos e COMMIT_NOTIFY): vão ao orderer.
 		OrdererMsgHandler(msg)
 	case *pb.ProtocolMessage_Close:
 		logger.Info().Int32("peerId", msg.SenderId).Msg("Connection closed by gRPC client.")
