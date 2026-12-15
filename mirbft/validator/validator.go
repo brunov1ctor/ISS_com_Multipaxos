@@ -14,7 +14,7 @@
 
 package validator
 
-import pb "github.com/hyperledger-labs/mirbft/protobufs"
+import pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 
 func Validate(sn int32, req *pb.Batch, leaderID int32) bool {
 	return true

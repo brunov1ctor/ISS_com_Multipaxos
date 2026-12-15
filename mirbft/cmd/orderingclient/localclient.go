@@ -9,9 +9,9 @@ import (
 
 	"github.com/rs/zerolog"
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/config"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
-	"github.com/hyperledger-labs/mirbft/tracing"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/tracing"
 )
 
 type LocalClient struct {

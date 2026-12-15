@@ -1,4 +1,4 @@
-module github.com/hyperledger-labs/mirbft
+module github.com/brunov1ctor/ISS_com_Multipaxos/mirbft
 
 go 1.21
 

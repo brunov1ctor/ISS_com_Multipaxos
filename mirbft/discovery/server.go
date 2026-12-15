@@ -22,7 +22,7 @@ import (
 	"strings"
 	"sync"
 
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 	logger "github.com/rs/zerolog/log"
 	"google.golang.org/grpc"
 )

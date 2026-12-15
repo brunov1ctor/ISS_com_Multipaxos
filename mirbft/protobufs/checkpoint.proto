@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-option go_package = "github.com/hyperledger-labs/mirbft/protobufs;protobufs";
+option go_package = "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs;protobufs";
 
 package protobufs;
 

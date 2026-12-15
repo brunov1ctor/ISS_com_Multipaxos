@@ -1,11 +1,6 @@
-// Package clientlib é a API de cliente de verdade pro MultiPaxosMulticast: Put/Get/Transfer
-// com escolha explícita de grupo (ou automática por hash, via as versões *Auto), lendo e
-// escrevendo um valor real através da máquina de estados em orderer/statemachine.go.
-//
-// Completamente separado do gerador de carga existente (cmd/orderingclient/client.go) -- não
-// o modifica nem depende dele; só reaproveita as peças de infraestrutura de conexão já
-// usadas por ele (config, membership, discovery, crypto, messenger).
-package clientlib
+// Package mulxos é a API de cliente do MultiPaxosMulticast: Multicast e Put/Get/Delete
+// com grupo explícito ou escolhido por hash (versões *Auto).
+package mulxos
 
 import (
 	"fmt"
@@ -15,13 +10,13 @@ import (
 
 	logger "github.com/rs/zerolog/log"
 
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/crypto"
-	"github.com/hyperledger-labs/mirbft/discovery"
-	"github.com/hyperledger-labs/mirbft/membership"
-	"github.com/hyperledger-labs/mirbft/messenger"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
-	"github.com/hyperledger-labs/mirbft/request"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/crypto"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/discovery"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/messenger"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/request"
 )
 
 // DefaultTimeout é quanto cada chamada (Put/Get/Transfer) espera por resposta antes de

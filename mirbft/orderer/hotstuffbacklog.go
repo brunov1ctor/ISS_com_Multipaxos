@@ -18,7 +18,7 @@ package orderer
 
 import (
 	logger "github.com/rs/zerolog/log"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 // Backlogs messages by height

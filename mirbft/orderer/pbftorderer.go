@@ -20,10 +20,10 @@ import (
 	"time"
 
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/log"
-	"github.com/hyperledger-labs/mirbft/manager"
-	"github.com/hyperledger-labs/mirbft/membership"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/log"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/manager"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 	"sort"
 )
 

@@ -14,7 +14,7 @@
 
 package tracing
 
-import "github.com/hyperledger-labs/mirbft/config"
+import "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
 
 // TODO: Use https://github.com/c9s/goprocinfo for CPU load tracing.
 

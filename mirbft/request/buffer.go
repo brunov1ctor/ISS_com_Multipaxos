@@ -18,9 +18,9 @@ import (
 	"sync"
 
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/log"
-	"github.com/hyperledger-labs/mirbft/util"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/log"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/util"
 )
 
 // Buffers Requests from a single client.

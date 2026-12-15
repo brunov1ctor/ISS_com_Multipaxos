@@ -7,8 +7,8 @@ import (
 
 	"github.com/rs/zerolog"
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/discovery"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/discovery"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 const (

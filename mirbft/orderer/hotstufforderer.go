@@ -17,13 +17,13 @@ package orderer
 import (
 	"sync"
 	"sync/atomic"
-    "github.com/hyperledger-labs/mirbft/crypto"
-    "github.com/hyperledger-labs/mirbft/membership"
+    "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/crypto"
+    "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/log"
-	"github.com/hyperledger-labs/mirbft/manager"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/log"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/manager"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 // Represents a HotStuff Orderer implementation.

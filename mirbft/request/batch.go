@@ -20,10 +20,10 @@ import (
 	"sync/atomic"
 
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/crypto"
-	"github.com/hyperledger-labs/mirbft/membership"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/crypto"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 // Represents a batch of requests.

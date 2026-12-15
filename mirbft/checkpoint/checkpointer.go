@@ -17,8 +17,8 @@ package checkpoint
 import (
 	"sync"
 
-	"github.com/hyperledger-labs/mirbft/manager"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/manager"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 // The Checkpointer is responsible for running the checkpointing protocol.

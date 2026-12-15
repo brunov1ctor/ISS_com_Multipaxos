@@ -20,8 +20,8 @@ import (
 	"time"
 
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/membership"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
 )
 
 type BucketGroup struct {

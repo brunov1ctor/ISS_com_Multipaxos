@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Verbos da API de cliente (clientlib), no mesmo estilo textual que o payload sintético do
+// Verbos da API de cliente (mulxos), no mesmo estilo textual que o payload sintético do
 // benchmark já usa ("GET K00000005", ...), só com prefixo "API" pra nunca colidir
 // com esses (o benchmark nunca produz "APIPUT"/"APIGET"). Valores são
 // base64-codificados no payload pra suportar bytes arbitrários sem ambiguidade com os

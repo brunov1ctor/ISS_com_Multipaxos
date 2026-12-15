@@ -17,9 +17,9 @@ package orderer
 import (
 	"sync"
 
-	"github.com/hyperledger-labs/mirbft/log"
-	"github.com/hyperledger-labs/mirbft/manager"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/log"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/manager"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 // The Orderer is responsible for ordering log Entries, i.e., creating the mapping between Entries and sequence numbers.

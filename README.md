@@ -5,7 +5,9 @@ Extensão do arcabouço ISS (Insanely Scalable State-Machine Replication), sobre
 O repositório traz dois ordenadores novos, além dos originais do ISS (PBFT, HotStuff e Raft):
 
 - **MultiPaxos:** consenso MultiPaxos com difusão para todas as réplicas (broadcast). É a linha de base dos experimentos.
-- **MultiPaxosMulticast:** cada grupo de réplicas ordena as próprias mensagens com MultiPaxos. Cada nó entrega os números de sequência (SNs) dos seus grupos em ordem, como o ISS entrega o seu log, o que dá uma ordem total global. Uma operação que toca vários grupos (cross-group) é decidida em cada grupo e entregue na maior das posições.
+- **MultiPaxosMulticast:** cada grupo de réplicas ordena as próprias mensagens com MultiPaxos. Cada nó entrega os números de sequência (SNs) dos seus grupos em ordem, como o ISS entrega o seu log, o que dá uma ordem total global. Cada mensagem vai a um único grupo.
+
+A API de cliente se chama **Mulxos** (pacote `mirbft/mulxos`).
 
 ## Estrutura
 
@@ -25,6 +27,23 @@ go build ./...
 ```
 
 Os resultados do artigo usaram binários compilados com **Go 1.23.4**. A partir do Go 1.24, a assinatura ECDSA da biblioteca padrão ficou mais lenta em processadores sem AVX2, como o Xeon E5530 das máquinas d710 do Emulab. Como o cliente assina cada requisição, a vazão medida nessas máquinas cai ~15%.
+
+## Usando a API Mulxos
+
+```sh
+go get github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/mulxos
+```
+
+```go
+import "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/mulxos"
+
+c, err := mulxos.Connect("config.yml", "10.10.1.1:9999") // config do cliente e endereço do discovery
+err = c.Put(1, "saldo", []byte("100"))                   // grava a chave no grupo 1
+v, ok, err := c.Get(1, "saldo")                          // lê do grupo 1
+r, err := c.Multicast(2, []byte("evento"))               // ordena e entrega no grupo 2; r.OrderSn é a posição
+```
+
+`PutAuto`, `GetAuto` e `DeleteAuto` escolhem o grupo pelo hash da chave. O arquivo de configuração tem o mesmo formato de `mirbft/config/config.yml`. A mesma API existe com interface C (`mirbft/cmd/libissmulticast`) e pela linha de comando (`orderingclient api ...`).
 
 ## Execução dos experimentos
 

@@ -13,9 +13,9 @@ import (
 	"strconv"
 
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/messenger"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/messenger"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )

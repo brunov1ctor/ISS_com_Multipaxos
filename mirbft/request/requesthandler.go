@@ -18,8 +18,8 @@ import (
 	"fmt"
 	"sort"
 
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
-	"github.com/hyperledger-labs/mirbft/tracing"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/tracing"
 )
 
 // handlerThreadIndex normaliza índice do canal para evitar panic com ClientId negativo

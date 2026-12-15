@@ -17,12 +17,12 @@ package manager
 import (
 	"sync"
 
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/log"
-	"github.com/hyperledger-labs/mirbft/membership"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
-	"github.com/hyperledger-labs/mirbft/request"
-	"github.com/hyperledger-labs/mirbft/util"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/log"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/request"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/util"
 )
 
 // Holds the state of the DummyManager.

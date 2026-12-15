@@ -15,8 +15,8 @@
 package manager
 
 import (
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/request"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/request"
 )
 
 // Represents a segment with a contiguous range of sequence numbers.

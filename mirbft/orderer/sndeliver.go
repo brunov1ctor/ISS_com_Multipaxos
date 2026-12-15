@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hyperledger-labs/mirbft/config"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 // snPos é a posição de um item: SN do lote e índice dentro dele.

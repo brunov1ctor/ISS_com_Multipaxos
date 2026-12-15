@@ -17,8 +17,8 @@ package manager
 import (
 	"sync"
 
-	"github.com/hyperledger-labs/mirbft/membership"
-	"github.com/hyperledger-labs/mirbft/request"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/request"
 )
 
 // A Manager orchestrates the interaction between the different modules (Log, Orderer, Checkpointer, ...).

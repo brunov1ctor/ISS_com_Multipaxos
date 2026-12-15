@@ -23,7 +23,7 @@ import (
 
 	"github.com/rs/zerolog"
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
 )
 
 type BufferedTrace struct {

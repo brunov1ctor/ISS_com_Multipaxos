@@ -15,7 +15,7 @@
 package announcer
 
 import (
-	"github.com/hyperledger-labs/mirbft/log"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/log"
 )
 
 // Dummy announcer implementation that only commits the Entry to the local log.

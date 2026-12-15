@@ -18,12 +18,12 @@ import (
 	"sync"
 
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/log"
-	"github.com/hyperledger-labs/mirbft/manager"
-	"github.com/hyperledger-labs/mirbft/membership"
-	"github.com/hyperledger-labs/mirbft/messenger"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/log"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/manager"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/messenger"
 
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 // Represents a simple implementation of a Checkpointer.

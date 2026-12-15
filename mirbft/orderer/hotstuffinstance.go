@@ -22,15 +22,15 @@ import (
 
 	"github.com/golang/protobuf/proto"
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/announcer"
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/log"
-	"github.com/hyperledger-labs/mirbft/manager"
-	"github.com/hyperledger-labs/mirbft/membership"
-	"github.com/hyperledger-labs/mirbft/messenger"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
-	"github.com/hyperledger-labs/mirbft/request"
-	"github.com/hyperledger-labs/mirbft/tracing"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/announcer"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/log"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/manager"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/messenger"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/request"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/tracing"
 )
 
 // Implements chained HotStuff for the sequence numbers of the segment.

@@ -1,4 +1,4 @@
-// Biblioteca compartilhada iss_multicast: expõe o clientlib com interface C, para ser usada
+// Biblioteca compartilhada iss_multicast: expõe o mulxos com interface C, para ser usada
 // de qualquer linguagem (C/C++ com #include, Python com ctypes, Java com JNA, Rust com FFI...).
 //
 // Compilar (gera também o iss_multicast.h):
@@ -20,12 +20,12 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/hyperledger-labs/mirbft/clientlib"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/mulxos"
 )
 
 var (
 	mu      sync.Mutex
-	client  *clientlib.Client
+	client  *mulxos.Client
 	lastErr string
 )
 
@@ -36,7 +36,7 @@ func fail(err error) C.int {
 	return -1
 }
 
-func get() (*clientlib.Client, C.int) {
+func get() (*mulxos.Client, C.int) {
 	mu.Lock()
 	defer mu.Unlock()
 	if client == nil {
@@ -48,7 +48,7 @@ func get() (*clientlib.Client, C.int) {
 
 //export iss_connect
 func iss_connect(configFile, discoveryAddr *C.char) C.int {
-	c, err := clientlib.Connect(C.GoString(configFile), C.GoString(discoveryAddr))
+	c, err := mulxos.Connect(C.GoString(configFile), C.GoString(discoveryAddr))
 	if err != nil {
 		return fail(err)
 	}

@@ -14,7 +14,7 @@
 
 package manager
 
-import "github.com/hyperledger-labs/mirbft/request"
+import "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/request"
 
 // Represents a Segment of the log that is handled by one ordering instance, independently of and in parallel with
 // other Segments. Segments are created by the Manager and all nodes receive information about Segments they are

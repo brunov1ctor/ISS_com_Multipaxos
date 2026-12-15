@@ -9,10 +9,10 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/hyperledger-labs/mirbft/clientlib"
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/membership"
-	"github.com/hyperledger-labs/mirbft/request"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/mulxos"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/request"
 )
 
 func printTopLevelHelp() {
@@ -108,10 +108,10 @@ func runAPIMode(args []string) {
 	configFile, discoveryAddr, cmd := args[0], args[1], args[2]
 	rest := args[3:]
 
-	// overload não usa clientlib (não é uma operação única da máquina de estados) -- ele liga
+	// overload não usa mulxos (não é uma operação única da máquina de estados) -- ele liga
 	// por dentro o MESMO gerador de carga contínuo do benchmark (RunBenchmarkClients, ver
 	// client.go), que tem sua própria pilha de conexão (newClient/discovery.RegisterClient).
-	// Tratado antes do clientlib.Connect pra não abrir duas conexões/registros à toa.
+	// Tratado antes do mulxos.Connect pra não abrir duas conexões/registros à toa.
 	if cmd == "overload" {
 		if err := runOverload(configFile, discoveryAddr, rest); err != nil {
 			fmt.Println(err)
@@ -125,7 +125,7 @@ func runAPIMode(args []string) {
 		return
 	}
 
-	c, err := clientlib.Connect(configFile, discoveryAddr)
+	c, err := mulxos.Connect(configFile, discoveryAddr)
 	if err != nil {
 		fmt.Println("connect:", err)
 		os.Exit(1)
@@ -140,7 +140,7 @@ func runAPIMode(args []string) {
 
 // dispatchCommand nunca chama os.Exit -- só devolve erro, pra cada chamador decidir o que
 // fazer (runAPIMode sai do processo; runREPL só imprime e continua o laço).
-func dispatchCommand(c *clientlib.Client, cmd string, rest []string) error {
+func dispatchCommand(c *mulxos.Client, cmd string, rest []string) error {
 	switch cmd {
 	case "ls":
 		if len(rest) != 0 {
@@ -268,7 +268,7 @@ func splitReplLine(line string) []string {
 // "overload" dentro do REPL não reaproveita a conexão do REPL -- usa seu próprio motor
 // (RunBenchmarkClients), igual fora do REPL; a linha fica bloqueada até a duração acabar.
 func runREPL(configFile, discoveryAddr string) {
-	c, err := clientlib.Connect(configFile, discoveryAddr)
+	c, err := mulxos.Connect(configFile, discoveryAddr)
 	if err != nil {
 		fmt.Println("connect:", err)
 		os.Exit(1)

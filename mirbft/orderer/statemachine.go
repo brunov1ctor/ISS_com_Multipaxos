@@ -1,4 +1,4 @@
-// Máquina de estados KV por grupo, usada pela API de cliente (clientlib). Mantém um mapa
+// Máquina de estados KV por grupo, usada pela API de cliente (mulxos). Mantém um mapa
 // chave->valor por grupo de dados, aplicado deterministicamente em toda réplica desse grupo,
 // na mesma ordem (ver applyEntryInOrder e o comentário em runSegment, multipaxosorderer.go,
 // sobre por que o gancho tem que ser exatamente ali). Completamente isolada do caminho de
@@ -10,9 +10,9 @@ package orderer
 import (
 	"sync"
 
-	"github.com/hyperledger-labs/mirbft/membership"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
-	"github.com/hyperledger-labs/mirbft/request"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/request"
 )
 
 // GroupState é o KV store de um grupo de dados: um mapa chave->valor, replicado

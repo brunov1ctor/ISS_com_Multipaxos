@@ -14,7 +14,7 @@
 
 package manager
 
-import "github.com/hyperledger-labs/mirbft/request"
+import "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/request"
 
 // Represents a segment with a non-contiguous ordered range of sequence numbers.
 // Each sequence number has a fixed distance form the previous sequence number.

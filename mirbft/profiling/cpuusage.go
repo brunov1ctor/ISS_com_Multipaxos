@@ -20,7 +20,7 @@ import (
 
 	linuxproc "github.com/c9s/goprocinfo/linux"
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/tracing"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/tracing"
 )
 
 func StartCPUTracing(trace tracing.Trace, interval time.Duration) {

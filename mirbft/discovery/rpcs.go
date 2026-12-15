@@ -20,8 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hyperledger-labs/mirbft/crypto"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/crypto"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 	logger "github.com/rs/zerolog/log"
 	"google.golang.org/grpc/peer"
 )

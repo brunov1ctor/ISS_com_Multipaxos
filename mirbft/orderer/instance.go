@@ -14,7 +14,7 @@
 
 package orderer
 
-import "github.com/hyperledger-labs/mirbft/manager"
+import "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/manager"
 
 type Instance interface {
 	init(seg manager.Segment, orderer *Orderer)

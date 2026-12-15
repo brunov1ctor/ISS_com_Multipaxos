@@ -21,10 +21,10 @@ import (
 	"sync"
 
 	logger "github.com/rs/zerolog/log"
-	"github.com/hyperledger-labs/mirbft/config"
-	"github.com/hyperledger-labs/mirbft/crypto"
-	"github.com/hyperledger-labs/mirbft/membership"
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/config"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/crypto"
+	"github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/membership"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 var (
@@ -281,7 +281,7 @@ func ReplicaMapper(payload []byte) []uint32 {
 			return []uint32{firstGroup()}
 		}
 		return []uint32{keyToGroup(parts[1])}
-	// Verbos da API de cliente (clientlib, ver request/command.go), quando o cliente não
+	// Verbos da API de cliente (mulxos, ver request/command.go), quando o cliente não
 	// escolheu o grupo: mesmo mapeamento por hash de GET/PUT.
 	case "APIPUT", "APIGET", "APIDELETE":
 		if len(parts) < 2 {

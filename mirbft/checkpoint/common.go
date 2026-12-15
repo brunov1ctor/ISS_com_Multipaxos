@@ -15,7 +15,7 @@
 package checkpoint
 
 import (
-	pb "github.com/hyperledger-labs/mirbft/protobufs"
+	pb "github.com/brunov1ctor/ISS_com_Multipaxos/mirbft/protobufs"
 )
 
 const (
