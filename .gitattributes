@@ -1,0 +1,3 @@
+# Quebra de linha LF em todo arquivo de texto, inclusive em checkouts no Windows:
+# os scripts de deploy rodam no Linux e falham com CRLF.
+* text=auto eol=lf
